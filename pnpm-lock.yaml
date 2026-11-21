@@ -165,7 +165,7 @@ settings:
 patchedDependencies:
   '@garudalinux/core@2.1.0': 9206d7261ba8c5dcbc09ad8ee4a67b369a2c8a978ddbbf7d2c130e152bc3305b
   '@openng/optimus-ui@2.0.2': 8db536acf77afdced21e69a68281ae66c54c95dbd544df9fd2b3135e2306d5f0
-  ghostty-web@0.4.0: 010f97df79538c7477b578cf3b284d4703c31cc66cf5f1d5d5c0f24eef14c226
+  ghostty-web@0.4.0: ae9695e4cb0bc9993d8a29d7c20fbb4bcd4d4d0e3c68be89d9663d4c0b6df0f3
 
 importers:
 
@@ -305,7 +305,7 @@ importers:
         version: 5.12.7
       ghostty-web:
         specifier: ^0.4.0
-        version: 0.4.0(patch_hash=010f97df79538c7477b578cf3b284d4703c31cc66cf5f1d5d5c0f24eef14c226)
+        version: 0.4.0(patch_hash=ae9695e4cb0bc9993d8a29d7c20fbb4bcd4d4d0e3c68be89d9663d4c0b6df0f3)
       highlight.js:
         specifier: ^11.12.0
         version: 11.12.0
@@ -14975,7 +14975,7 @@ snapshots:
       readable-stream: 4.8.0
       safe-buffer: 5.2.1
 
-  ghostty-web@0.4.0(patch_hash=010f97df79538c7477b578cf3b284d4703c31cc66cf5f1d5d5c0f24eef14c226): {}
+  ghostty-web@0.4.0(patch_hash=ae9695e4cb0bc9993d8a29d7c20fbb4bcd4d4d0e3c68be89d9663d4c0b6df0f3): {}
 
   gl-matrix@3.4.4: {}
 

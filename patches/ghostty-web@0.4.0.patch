@@ -1,5 +1,5 @@
 diff --git a/dist/ghostty-web.js b/dist/ghostty-web.js
-index a4ca427b95288e70c782ce303013cd644893dcec..325bb807b64057f7d0ab3a44b703cff2662eb7ec 100644
+index a4ca427b95288e70c782ce303013cd644893dcec..61e4a6d1bc306da58b72b8dbb7f2aeb368765a50 100644
 --- a/dist/ghostty-web.js
 +++ b/dist/ghostty-web.js
 @@ -1385,7 +1385,7 @@ class $ {
@@ -11,6 +11,15 @@ index a4ca427b95288e70c782ce303013cd644893dcec..325bb807b64057f7d0ab3a44b703cff2
      this.canvas.style.width = `${g}px`, this.canvas.style.height = `${E}px`, this.canvas.width = g * this.devicePixelRatio, this.canvas.height = E * this.devicePixelRatio, this.ctx.scale(this.devicePixelRatio, this.devicePixelRatio), this.ctx.textBaseline = "alphabetic", this.ctx.textAlign = "left", this.ctx.fillStyle = this.theme.background, this.ctx.fillRect(0, 0, g, E);
    }
    // ==========================================================================
+@@ -1398,7 +1398,7 @@ class $ {
+     var U;
+     this.currentBuffer = A;
+     const I = A.getCursor(), D = A.getDimensions(), i = E ? E.getScrollbackLength() : 0;
+-    (U = A.needsFullRedraw) != null && U.call(A) && (B = !0), (this.canvas.width !== D.cols * this.metrics.width * this.devicePixelRatio || this.canvas.height !== D.rows * this.metrics.height * this.devicePixelRatio) && (this.resize(D.cols, D.rows), B = !0), g !== this.lastViewportY && (B = !0, this.lastViewportY = g);
++    (U = A.needsFullRedraw) != null && U.call(A) && (B = !0), (this.canvas.width !== Math.floor((D.cols * this.metrics.width + 8) * this.devicePixelRatio) || this.canvas.height !== Math.floor(D.rows * this.metrics.height * this.devicePixelRatio)) && (this.resize(D.cols, D.rows), B = !0), g !== this.lastViewportY && (B = !0, this.lastViewportY = g);
+     const s = I.x !== this.lastCursorPosition.x || I.y !== this.lastCursorPosition.y;
+     if (s || this.cursorBlink) {
+       if (!B && !A.isRowDirty(I.y)) {
 @@ -1491,7 +1491,7 @@ class $ {
     */
    renderLine(A, B, g) {
@@ -49,7 +58,36 @@ index a4ca427b95288e70c782ce303013cd644893dcec..325bb807b64057f7d0ab3a44b703cff2
        if (I >= N && I <= N + s) {
          g.preventDefault(), g.stopPropagation(), g.stopImmediatePropagation();
          const M = w - k * 2, a = this.rows, h = E + a, G = Math.max(20, a / h * M), U = this.viewportY / E, t = k + (M - G) * (1 - U);
-@@ -2834,7 +2834,7 @@ class IA {
+@@ -2255,8 +2255,7 @@ class IA {
+     if (!this.renderer || !this.wasmTerm || !this.canvas)
+       return;
+     this.selectionManager && this.selectionManager.clearSelection(), this.renderer.resize(this.cols, this.rows);
+-    const A = this.renderer.getMetrics();
+-    this.canvas.width = A.width * this.cols, this.canvas.height = A.height * this.rows, this.canvas.style.width = `${A.width * this.cols}px`, this.canvas.style.height = `${A.height * this.rows}px`, this.renderer.render(this.wasmTerm, !0, this.viewportY, this);
++    this.renderer.render(this.wasmTerm, !0, this.viewportY, this);
+   }
+   /**
+    * Parse a CSS color string to 0xRRGGBB format.
+@@ -2387,7 +2386,7 @@ class IA {
+    */
+   writeInternal(A, B) {
+     var g;
+-    this.wasmTerm.write(A), this.processTerminalResponses(), typeof A == "string" && A.includes("\x07") ? this.bellEmitter.fire() : A instanceof Uint8Array && A.includes(7) && this.bellEmitter.fire(), (g = this.linkDetector) == null || g.invalidateCache(), this.viewportY !== 0 && this.scrollToBottom(), typeof A == "string" && A.includes("\x1B]") && this.checkForTitleChange(A), B && requestAnimationFrame(B);
++    this.wasmTerm.write(A), this.processTerminalResponses(), typeof A == "string" && A.includes("\x07") ? this.bellEmitter.fire() : A instanceof Uint8Array && A.includes(7) && this.bellEmitter.fire(), (g = this.linkDetector) == null || g.invalidateCache(), typeof A == "string" && A.includes("\x1B]") && this.checkForTitleChange(A), B && requestAnimationFrame(B);
+   }
+   /**
+    * Write data with newline
+@@ -2423,8 +2422,7 @@ class IA {
+     if (this.assertOpen(), A === this.cols && B === this.rows)
+       return;
+     this.cols = A, this.rows = B, this.wasmTerm.resize(A, B), this.renderer.resize(A, B);
+-    const g = this.renderer.getMetrics();
+-    this.canvas.width = g.width * A, this.canvas.height = g.height * B, this.canvas.style.width = `${g.width * A}px`, this.canvas.style.height = `${g.height * B}px`, this.resizeEmitter.fire({ cols: A, rows: B }), this.renderer.render(this.wasmTerm, !0, this.viewportY, this);
++    this.resizeEmitter.fire({ cols: A, rows: B }), this.renderer.render(this.wasmTerm, !0, this.viewportY, this);
+   }
+   /**
+    * Clear terminal screen
+@@ -2834,7 +2832,7 @@ class IA {
      return this.assertOpen(), this.wasmTerm.hasMouseTracking();
    }
  }

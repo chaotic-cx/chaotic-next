@@ -265,9 +265,8 @@ export class GhosttyLogComponent implements OnInit, OnDestroy {
 
     const delta = chunks.slice(this.consumedLength, end).join('');
     this.consumedLength = end;
-    const normalized = this.normalizeChunk(delta);
-    if (normalized) {
-      this.terminal.write(normalized, () => this.afterWrite());
+    if (delta) {
+      this.terminal.write(delta, () => this.afterWrite());
     }
 
     if (this.consumedLength < this.receivedLength) {
@@ -468,10 +467,6 @@ export class GhosttyLogComponent implements OnInit, OnDestroy {
     this.terminal?.dispose();
   }
 
-  private normalizeChunk(text: string): string {
-    return text.replace(/\r\n/g, '\n').replace(/[ \t]+$/gm, '');
-  }
-
   /** Writes the whole scrollback. Wrapped rows join the row above, so long lines stay whole. */
   private bufferText(): string {
     const buffer = this.terminal?.buffer.active;
@@ -549,6 +544,14 @@ export class GhosttyLogComponent implements OnInit, OnDestroy {
     this.updateLineNumbers();
   }
 
+  // `FitAddon.fit()` drops every call within 50 ms of a resize, so the terminal is resized directly.
+  private fitTerminal(): void {
+    const dimensions = this.fitAddon?.proposeDimensions();
+    if (dimensions) {
+      this.terminal?.resize(dimensions.cols, dimensions.rows);
+    }
+  }
+
   private initTerminal(): void {
     const container = this.terminalDiv()?.nativeElement;
     if (!container) return;
@@ -613,13 +616,13 @@ export class GhosttyLogComponent implements OnInit, OnDestroy {
       { passive: false },
     );
 
-    this.fitAddon.fit();
+    this.fitTerminal();
     this.measureGutter();
     this.updateLineNumbers();
 
     this.resizeObserver = new ResizeObserver(() => {
       requestAnimationFrame(() => {
-        this.fitAddon?.fit();
+        this.fitTerminal();
         this.measureGutter();
         this.updateLineNumbers();
       });
