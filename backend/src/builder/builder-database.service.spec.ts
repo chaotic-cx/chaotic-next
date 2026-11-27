@@ -175,6 +175,43 @@ describe('BuilderDatabaseService deferred deployment checks', () => {
     expect(eventuallyBumpAffected).toHaveBeenCalledWith(deployedBuild);
   });
 
+  it('runs the checks of a build whose deployment was announced before its success event', async () => {
+    const eventuallyBumpAffected = vi.fn(async () => undefined);
+    const service = createDeploymentService({
+      updateChaoticVersions: vi.fn(async () => undefined),
+      eventuallyBumpAffected,
+    });
+    (service as unknown as { pendingDeploymentChecks: unknown[] }).pendingDeploymentChecks = [];
+    (service as unknown as { dbConnections: { build: BuildRepositoryStub } }).dbConnections.build = {
+      save: (build) => Promise.resolve(build),
+    };
+
+    await service.runDeferredDeploymentChecks({ arch: 'x86_64', pkgname: 'paru', target_repo: 'chaotic-aur' });
+    await service.logBuild(makeCtx('builds.success', buildPayload(BuildStatus.SUCCESS)));
+    await vi.waitFor(() => expect(eventuallyBumpAffected).toHaveBeenCalledTimes(1));
+    await bumpChainOf(service);
+
+    expect((service as unknown as { pendingDeploymentChecks: unknown[] }).pendingDeploymentChecks).toHaveLength(0);
+  });
+
+  it('uses an announcement for one build only', async () => {
+    const eventuallyBumpAffected = vi.fn(async () => undefined);
+    const service = createDeploymentService({
+      updateChaoticVersions: vi.fn(async () => undefined),
+      eventuallyBumpAffected,
+    });
+    (service as unknown as { pendingDeploymentChecks: unknown[] }).pendingDeploymentChecks = [];
+    (service as unknown as { dbConnections: { build: BuildRepositoryStub } }).dbConnections.build = {
+      save: (build) => Promise.resolve(build),
+    };
+
+    await service.runDeferredDeploymentChecks({ arch: 'x86_64', pkgname: 'paru', target_repo: 'chaotic-aur' });
+    await service.logBuild(makeCtx('builds.success', buildPayload(BuildStatus.SUCCESS)));
+    await service.logBuild(makeCtx('builds.success', buildPayload(BuildStatus.SUCCESS)));
+
+    expect((service as unknown as { pendingDeploymentChecks: unknown[] }).pendingDeploymentChecks).toHaveLength(1);
+  });
+
   it('resolves a request during a refresh only after one more refresh', async () => {
     let finishFirst: () => void = () => undefined;
     const updateChaoticVersions = vi

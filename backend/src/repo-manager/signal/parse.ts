@@ -179,13 +179,12 @@ export function parseReadelfRelocations(output: string): RelocationEntry[] {
   const entries: RelocationEntry[] = [];
   const lines = output.split('\n');
   for (let i = 0; i < lines.length; i++) {
-    let line = lines[i].trim();
-    const match = /^([0-9a-f]{8,16})\s+[0-9a-f]+\s+(\S+)\s+([0-9a-f]+)\s+(\S+)/.exec(line);
+    const match = /^([0-9a-f]{8,16})\s+[0-9a-f]+\s+(\S+)\s+([0-9a-f]+)\s+(\S+)/.exec(lines[i].trim());
     if (!match) continue;
 
     // Consume wrapped continuation lines (they only extend the symbol column).
     while (i + 1 < lines.length && !/^[0-9a-f]{8,16}\s+[0-9a-f]+\s+R_/.test(lines[i + 1].trim())) {
-      line += lines[++i].trim();
+      i++;
     }
 
     const entry: RelocationEntry = { offset: parseInt(match[1], 16), type: match[2] };
@@ -274,7 +273,6 @@ export const RUNTIME_INTERPRETER_PREFIX: Partial<Record<RuntimeName, string>> = 
   ruby: 'libruby',
 };
 
-/** The interpreter prefixes as a list, used for family matching. */
 const RUNTIME_SONAME_PREFIXES: readonly string[] = Object.values(RUNTIME_INTERPRETER_PREFIX);
 
 export const HASKELL_SONAME_PREFIX = 'libHS';
@@ -322,6 +320,25 @@ export function latestAnalysisByKey<T extends { version: string }>(
   return latest;
 }
 
+/**
+ * Version order alone keeps a pkgver downgrade on the old analysis (gklib 5.1.1 to 0.0.1).
+ * Without an analysis of the current release, the newest version wins.
+ */
+export function currentAnalysisByKey<T extends { version: string }>(
+  analyses: readonly T[],
+  keyOf: (row: T) => string,
+  currentReleaseOf: (row: T) => string | undefined,
+): Map<string, T> {
+  const current = latestAnalysisByKey(analyses, keyOf);
+  for (const row of analyses) {
+    if (row.version === currentReleaseOf(row)) {
+      current.set(keyOf(row), row);
+    }
+  }
+
+  return current;
+}
+
 function splitArchVersion(version: string): { epoch: string; version: string; pkgrel: string } {
   const [epochAndRest, pkgrel] = version.includes('-') ? version.split('-') : [version, ''];
   const [epoch, rest] = epochAndRest.includes(':') ? epochAndRest.split(':') : ['', epochAndRest];
@@ -350,7 +367,6 @@ function compareSegments(a: string, b: string): number {
     if (aNum && !bNum) return 1;
     if (!aNum && bNum) return -1;
 
-    // Both numeric: consume the full run and compare by value.
     let na = 0;
     let nb = 0;
     while (i < lenA && /\d/.test(a[i])) {
@@ -372,8 +388,8 @@ function compareSegments(a: string, b: string): number {
 export function compareArchVersions(a: string, b: string): number {
   const pa = splitArchVersion(a);
   const pb = splitArchVersion(b);
-  const epochA = pa.epoch === '' ? 0 : Number(pa.epoch);
-  const epochB = pb.epoch === '' ? 0 : Number(pb.epoch);
+  const epochA = Number(pa.epoch);
+  const epochB = Number(pb.epoch);
   if (epochA !== epochB) return epochA > epochB ? 1 : -1;
 
   const ver = compareSegments(pa.version, pb.version);

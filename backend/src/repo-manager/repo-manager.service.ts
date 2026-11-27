@@ -50,7 +50,7 @@ import { RepoManager } from './repo-manager';
 import { ArchlinuxPackage, PackageElfAnalysis } from './repo-manager.entity';
 import { REPO_READER_FACTORY, REPO_WRITER, type RepoReader, type RepoReaderFactory, type RepoWriter } from './repo-rw';
 import { RebuildTriggerService, SignalScanService } from './scan';
-import { latestAnalysesByPackage } from './scan/latest-analyses';
+import { analysisKey, currentAnalyses, latestAnalysesByPackage, loadCurrentReleases } from './scan/latest-analyses';
 import {
   ARCH_PKG_TYPE,
   BASE_SYSTEM_SONAMES,
@@ -59,7 +59,6 @@ import {
   compareArchVersions,
   type DependencyEdge,
   type DependencyNode,
-  latestAnalysisByKey,
   pkgTypeOf,
   worstFixability,
 } from './signal';
@@ -260,10 +259,9 @@ export class RepoManagerService implements OnModuleInit {
     const { page: safePage, perPage: safePerPage, skip } = resolvePagination(page, perPage);
     const allChaotic = await this.elfAnalysisRepository.find({
       where: { pkgType: pkgTypeOf(TriggerType.CHAOTIC) },
-      select: { pkgId: true, version: true, broken: true, brokenReasons: true, brokenIssues: true },
+      select: { pkgType: true, pkgId: true, version: true, broken: true, brokenReasons: true, brokenIssues: true },
     });
-    const latest = latestAnalysisByKey(allChaotic, (row) => String(row.pkgId));
-    const brokenAnalyses = [...latest.values()].filter((a) => a.broken);
+    const brokenAnalyses = await this.currentBrokenAnalyses(allChaotic);
     if (brokenAnalyses.length === 0) return paginate([], 0, safePage, safePerPage);
 
     const chaoticIds = [...new Set(brokenAnalyses.map((a) => a.pkgId))];
@@ -486,11 +484,18 @@ export class RepoManagerService implements OnModuleInit {
     if (pkgs.length === 0) return new Map();
 
     const rows = await this.elfAnalysisRepository.find({
-      where: { pkgType: pkgTypeOf(TriggerType.CHAOTIC), pkgId: In(pkgs.map((p) => p.id)), broken: true },
-      select: { pkgId: true, version: true, brokenReasons: true },
+      where: { pkgType: pkgTypeOf(TriggerType.CHAOTIC), pkgId: In(pkgs.map((p) => p.id)) },
+      select: { pkgType: true, pkgId: true, version: true, broken: true, brokenReasons: true },
     });
-    const latest = latestAnalysisByKey(rows, (row) => String(row.pkgId));
-    return new Map([...latest.values()].map((row) => [row.pkgId, row.brokenReasons]));
+    const broken = await this.currentBrokenAnalyses(rows);
+    return new Map(broken.map((row) => [row.pkgId, row.brokenReasons]));
+  }
+
+  private async currentBrokenAnalyses<T extends Pick<PackageElfAnalysis, 'pkgType' | 'pkgId' | 'version' | 'broken'>>(
+    rows: T[],
+  ): Promise<T[]> {
+    const releases = await loadCurrentReleases(this.archlinuxPackageRepository, this.packageRepository);
+    return [...currentAnalyses(rows, analysisKey, releases).values()].filter((row) => row.broken);
   }
 
   /**
@@ -533,8 +538,8 @@ export class RepoManagerService implements OnModuleInit {
 
     for (const pkg of chaoticPkgs) nameById.set(`${CHAOTIC_PKG_TYPE}:${pkg.id}`, pkg.pkgname);
 
-    // Keep only the latest analysis per package.
-    const latest = latestAnalysisByKey(analyses, (a) => `${a.pkgType}:${a.pkgId}`);
+    const releases = await loadCurrentReleases(this.archlinuxPackageRepository, this.packageRepository);
+    const latest = currentAnalyses(analyses, analysisKey, releases);
     const nodes: DependencyNode[] = [...latest.values()].map((analysis) => ({
       pkgType: analysis.pkgType,
       pkgId: analysis.pkgId,
@@ -636,7 +641,8 @@ export class RepoManagerService implements OnModuleInit {
     const needed = neededSonames.filter((soname) => !BASE_SYSTEM_SONAMES.has(soname));
     if (needed.length === 0) return [];
 
-    const latest = await latestAnalysesByPackage(this.elfAnalysisRepository);
+    const releases = await loadCurrentReleases(this.archlinuxPackageRepository, this.packageRepository);
+    const latest = await latestAnalysesByPackage(this.elfAnalysisRepository, releases);
     const archRows = [...latest.values()].filter((row) => row.pkgType === pkgTypeOf(TriggerType.ARCH));
     if (archRows.length === 0) return [];
 

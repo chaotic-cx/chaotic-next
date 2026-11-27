@@ -1,7 +1,7 @@
 import { Package } from '../../builder/builder.entity';
 import { TriggerType } from '../../interfaces/repo-manager';
-import { type ArchlinuxPackage, type PackageElfAnalysis } from '../repo-manager.entity';
-import { latestAnalysisByKey, pkgTypeOf } from '../signal';
+import { type ArchlinuxPackage, type PackageElfAnalysis, type PackageElfPkgType } from '../repo-manager.entity';
+import { currentAnalysisByKey, pkgTypeOf, releaseVersion } from '../signal';
 import { IsNull, type Repository } from 'typeorm';
 
 export interface ActiveAnalysis {
@@ -9,17 +9,61 @@ export interface ActiveAnalysis {
   analysis: PackageElfAnalysis;
 }
 
-export function analysisKey(analysis: Pick<PackageElfAnalysis, 'pkgType' | 'pkgId'>): string {
+type AnalysisRef = Pick<PackageElfAnalysis, 'pkgType' | 'pkgId'>;
+
+// Keyed by analysisKey.
+export type CurrentReleases = Map<string, string>;
+
+const RELEASE_COLUMNS = { id: true, version: true, pkgrel: true, bump: true } as const;
+
+export function analysisKey(analysis: AnalysisRef): string {
   return `${analysis.pkgType}:${analysis.pkgId}`;
+}
+
+export async function loadCurrentReleases(
+  archRepository: Repository<ArchlinuxPackage>,
+  packageRepository: Repository<Package>,
+): Promise<CurrentReleases> {
+  const [archPkgs, chaoticPkgs] = await Promise.all([
+    archRepository.find({ select: RELEASE_COLUMNS }),
+    packageRepository.find({ select: RELEASE_COLUMNS }),
+  ]);
+  const releases: CurrentReleases = new Map();
+  addReleases(releases, pkgTypeOf(TriggerType.ARCH), archPkgs);
+  addReleases(releases, pkgTypeOf(TriggerType.CHAOTIC), chaoticPkgs);
+
+  return releases;
+}
+
+function addReleases(
+  releases: CurrentReleases,
+  pkgType: PackageElfPkgType,
+  pkgs: (ArchlinuxPackage | Package)[],
+): void {
+  for (const pkg of pkgs) {
+    const release = releaseVersion(pkg);
+    if (release) {
+      releases.set(analysisKey({ pkgType, pkgId: pkg.id }), release);
+    }
+  }
+}
+
+export function currentAnalyses<T extends AnalysisRef & { version: string }>(
+  analyses: readonly T[],
+  keyOf: (row: T) => string,
+  releases: CurrentReleases,
+): Map<string, T> {
+  return currentAnalysisByKey(analyses, keyOf, (row) => releases.get(analysisKey(row)));
 }
 
 export async function latestAnalysesByPackage(
   repository: Repository<PackageElfAnalysis>,
+  releases: CurrentReleases,
 ): Promise<Map<string, PackageElfAnalysis>> {
   const analyses = await repository.find({
     select: { pkgType: true, pkgId: true, version: true, providedSonames: true },
   });
-  return latestAnalysisByKey(analyses, analysisKey);
+  return currentAnalyses(analyses, analysisKey, releases);
 }
 
 /**
@@ -30,11 +74,12 @@ export async function latestActiveAnalysesByPackage(
   archRepository: Repository<ArchlinuxPackage>,
   packageRepository: Repository<Package>,
 ): Promise<Map<string, ActiveAnalysis>> {
-  const [latest, archPkgs, chaoticPkgs] = await Promise.all([
-    latestAnalysesByPackage(analysisRepository),
+  const [releases, archPkgs, chaoticPkgs] = await Promise.all([
+    loadCurrentReleases(archRepository, packageRepository),
     archRepository.find({ where: { deactivatedAt: IsNull() }, select: { id: true, pkgname: true } }),
     packageRepository.find({ where: { isActive: true }, select: { id: true, pkgname: true } }),
   ]);
+  const latest = await latestAnalysesByPackage(analysisRepository, releases);
   const nameByKey = new Map<string, string>();
   for (const pkg of archPkgs) {
     nameByKey.set(analysisKey({ pkgType: pkgTypeOf(TriggerType.ARCH), pkgId: pkg.id }), pkg.pkgname);

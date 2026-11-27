@@ -18,14 +18,13 @@ import {
   type FixabilityContext,
   formatBrokenDependency,
   isPackageMetadata,
-  latestAnalysisByKey,
   MIN_PROVIDED_SONAMES,
   pkgTypeOf,
   type RuntimeName,
   sonameStems,
   triggerTypeOf,
 } from '../signal';
-import { latestActiveAnalysesByPackage } from './latest-analyses';
+import { analysisKey, currentAnalyses, latestActiveAnalysesByPackage, loadCurrentReleases } from './latest-analyses';
 import { loadRuntimeVersions } from './runtime-versions';
 
 export interface ScannedPackage {
@@ -141,7 +140,6 @@ function checkBroken(analysis: BrokenCandidate, ctx: BrokenCheckContext): Broken
     reasonsAsBuilt: new Set(brokenReasonsAsBuilt),
     isSourceCompiled: ctx.sourceCompiledIds.has(analysis.pkgId),
   };
-
   return {
     id: analysis.id,
     pkgType: analysis.pkgType,
@@ -242,7 +240,6 @@ export class SignalIndex {
         hasCompiledCode: pkg.hasCompiledCode,
         isSourceCompiled: consumer?.isSourceCompiled ?? false,
       });
-
       await this.analysisRepository.update(where, { pluginOf });
     }
 
@@ -279,7 +276,8 @@ export class SignalIndex {
     const candidates = await this.loadBrokenCandidates(filter);
 
     // Old versions must not show up in the broken table.
-    const latest = latestAnalysisByKey(candidates, (a) => `${a.pkgType}:${a.pkgId}`);
+    const releases = await loadCurrentReleases(this.archlinuxPackageRepository, this.packageRepository);
+    const latest = currentAnalyses(candidates, analysisKey, releases);
     const notSkipped = [...latest.values()].filter((analysis) => !skipIds.has(analysis.pkgId));
     if (notSkipped.length === 0) return;
 
@@ -331,7 +329,6 @@ export class SignalIndex {
       where: { skipSignalScan: true },
       select: { id: true },
     });
-
     return new Set(rows.map((row) => row.id));
   }
 
@@ -342,7 +339,6 @@ export class SignalIndex {
       where: { id: In(pkgIds), isSourceCompiled: true },
       select: { id: true },
     });
-
     return new Set(rows.map((row) => row.id));
   }
 
@@ -368,7 +364,6 @@ export class SignalIndex {
       brokenSince: true,
       brokenReasonsAsBuilt: true,
     };
-
     if (filter === undefined) return this.analysisRepository.find({ where: { pkgType: CHAOTIC_PKG_TYPE }, select });
 
     const chaoticEntries = filter.filter((entry) => entry.pkgType === TriggerType.CHAOTIC);
@@ -382,7 +377,6 @@ export class SignalIndex {
 
   async getDirectoryIndex(): Promise<DirectoryIndex> {
     const cache = await this.loadDirectoryCache();
-
     return cache.index;
   }
 
@@ -397,6 +391,7 @@ export class SignalIndex {
 
     const index = await this.getDirectoryIndex();
     await this.loadOwnerFiles(index, collectPluginCandidates(files, index));
+
     return derivePluginOf(files, index, options);
   }
 
@@ -451,6 +446,7 @@ export class SignalIndex {
     }
 
     this.directoryCache = cache;
+
     return cache;
   }
 
@@ -472,7 +468,6 @@ export class SignalIndex {
           })
         : Promise.resolve([]),
     ]);
-
     return { archPkgs, chaoticPkgs };
   }
 
@@ -526,7 +521,6 @@ export class SignalIndex {
       this.findAnalyses(ARCH_PKG_TYPE, archIds, select),
       this.findAnalyses(CHAOTIC_PKG_TYPE, chaoticIds, select),
     ]);
-
     for (const row of archRows) {
       applyOwnerDirs(cache, encodeOwnerKey(TriggerType.ARCH, row.pkgId), row);
     }
@@ -606,7 +600,6 @@ export class SignalIndex {
      * stored consumer of the touched namespaces, not only the changed rows.
      */
     const touched = [...new Set(analyses.map((a) => a.pkgType))];
-
     for (const pkgType of touched) {
       await this.recomputePluginOfPkgType(pkgType);
     }
@@ -624,7 +617,6 @@ export class SignalIndex {
       where: { pkgType },
       select: { pkgType: true, pkgId: true, version: true },
     });
-
     await this.recomputePluginOf(analyses);
   }
 

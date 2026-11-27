@@ -28,7 +28,6 @@ import {
   formatBrokenDependency,
   formatConsumerAbiBreak,
   hasSuccessor,
-  latestAnalysisByKey,
   pkgTypeOf,
   releaseVersion,
   type RuntimeName,
@@ -37,7 +36,13 @@ import {
 } from '../signal';
 import { pickBaselineVersion } from './baseline-version';
 import { DependencyClosure, type DependencyRecord } from './dependency-closure';
-import { type ActiveAnalysis, analysisKey, latestActiveAnalysesByPackage } from './latest-analyses';
+import {
+  type ActiveAnalysis,
+  analysisKey,
+  currentAnalyses,
+  latestActiveAnalysesByPackage,
+  loadCurrentReleases,
+} from './latest-analyses';
 import { groupByPkgbase, pkgbaseOf, recordedDeps } from './pkgbase-outputs';
 import { loadRuntimeVersions } from './runtime-versions';
 
@@ -485,6 +490,7 @@ export class TriggerDetector {
         ...(await this.elfAnalysisRepository.find({
           where: { pkgType: pkgTypeOf(TriggerType.CHAOTIC), pkgId: In(batch) },
           select: {
+            pkgType: true,
             pkgId: true,
             version: true,
             files: true,
@@ -504,11 +510,8 @@ export class TriggerDetector {
 
     this.pino.debug({ analyses: rows.length, packages: pkgIds.length }, 'Loaded latest Chaotic analyses');
 
-    /**
-     * Keep the newest version per package by Arch version order, not DB string
-     * order (which misorders e.g. 2:13 vs 2:9 or 1.10 vs 1.9).
-     */
-    const latest = latestAnalysisByKey(rows, (row) => String(row.pkgId));
+    const releases = await loadCurrentReleases(this.archlinuxPackageRepository, this.packagesRepository);
+    const latest = currentAnalyses(rows, (row) => String(row.pkgId), releases);
     for (const [key, row] of latest) {
       map.set(Number(key), row);
     }
@@ -909,8 +912,7 @@ export class TriggerDetector {
         select: { id: true },
       });
       const bumpedPkgId = pkgbasePkg ? pkgbasePkg.id : output.id;
-      const alreadyBumped = await this.bumpedSince(bumpedPkgId, brokenSince);
-      if (alreadyBumped) continue;
+      if (await this.isCoveredByBump(bumpedPkgId, analysis, brokenSince)) continue;
 
       const { deps, stems } = await this.currentBrokenDependencies(analysis);
       if (!deps.some((dep) => hasSuccessor(dep, stems))) {
@@ -1003,8 +1005,7 @@ export class TriggerDetector {
       if (!brokenSince || !analysis || pkg.skipSignalScan) continue;
 
       const pkgbaseId = pkgbaseIds.get(`${pkg.repo.id}|${pkgbaseOf(pkg)}`) ?? pkg.id;
-      const alreadyBumped = await this.bumpedSince(pkgbaseId, brokenSince);
-      if (!alreadyBumped) {
+      if (!(await this.isCoveredByBump(pkgbaseId, analysis, brokenSince))) {
         uncovered.push({ pkg, analysis, brokenSince });
       }
     }
@@ -1064,9 +1065,27 @@ export class TriggerDetector {
 
     const rows = await this.elfAnalysisRepository.find({
       where: { pkgType: pkgTypeOf(TriggerType.ARCH), pkgId: In(pkgIds) },
-      select: { pkgId: true, version: true, providedSonames: true, providedVersionNodes: true },
+      select: { pkgType: true, pkgId: true, version: true, providedSonames: true, providedVersionNodes: true },
     });
-    return [...latestAnalysisByKey(rows, (row) => String(row.pkgId)).values()];
+    const releases = await loadCurrentReleases(this.archlinuxPackageRepository, this.packagesRepository);
+    return [...currentAnalyses(rows, (row) => String(row.pkgId), releases).values()];
+  }
+
+  /**
+   * A late scan dates the break to the scan, so a bump for the same reasons before it counts too.
+   * The release of that scan was built after the bump, so one more rebuild does not fix the break.
+   */
+  private async isCoveredByBump(pkgId: number, analysis: PackageElfAnalysis, brokenSince: Date): Promise<boolean> {
+    if (await this.bumpedSince(pkgId, brokenSince)) return true;
+
+    const lastBump = await this.packagesRepository.manager.findOne(PackageBump, {
+      where: { pkg: { id: pkgId } },
+      select: { id: true, details: true, timestamp: true },
+      order: { timestamp: 'DESC' },
+    });
+    if (!lastBump || analysis.scannedAt < lastBump.timestamp) return false;
+
+    return sameReasons(lastBump.details ?? [], summarizeDetails(analysis.brokenReasons ?? []));
   }
 
   private async bumpedSince(pkgId: number, since: Date): Promise<boolean> {
@@ -1161,6 +1180,13 @@ export class TriggerDetector {
     const owner = await this.packagesRepository.findOne({ where: { id: provider.pkgId } });
     return owner ? { owner, triggerFrom: TriggerType.CHAOTIC } : null;
   }
+}
+
+function sameReasons(a: string[], b: string[]): boolean {
+  if (a.length === 0 || a.length !== b.length) return false;
+
+  const reasons = new Set(a);
+  return b.every((reason) => reasons.has(reason));
 }
 
 /**

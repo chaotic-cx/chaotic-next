@@ -57,6 +57,12 @@ interface PendingDeploymentCheck {
   targetRepo: string;
 }
 
+interface DeploymentAnnouncement {
+  pkgbase: string;
+  targetRepo: string;
+  announcedAt: number;
+}
+
 function finiteOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
@@ -102,6 +108,7 @@ export class BuilderDatabaseService extends Service {
    * their packages; drained once database.success signals the deployment.
    */
   private pendingDeploymentChecks: PendingDeploymentCheck[] = [];
+  private recentAnnouncements: DeploymentAnnouncement[] = [];
   private bumpChain: Promise<void> = Promise.resolve();
 
   private refreshInFlight: Promise<void> | null = null;
@@ -241,21 +248,7 @@ export class BuilderDatabaseService extends Service {
      * its packages, so update-triggering work waits for database.success.
      */
     if (params.status === BuildStatus.SUCCESS) {
-      this.pino.debug(
-        {
-          pkgname: params.pkgname,
-          target_repo: params.target_repo,
-          pendingChecks: this.pendingDeploymentChecks.length + 1,
-        },
-        'Queued build for deployment checks',
-      );
-      this.pendingDeploymentChecks.push({
-        build,
-        pkgbase: pkg.pkgbaseName ?? pkg.pkgname,
-        pkgname: params.pkgname,
-        queuedAt: Date.now(),
-        targetRepo: params.target_repo,
-      });
+      this.deferDeploymentCheck(build, pkg.pkgbaseName ?? pkg.pkgname, params);
     }
 
     try {
@@ -310,7 +303,65 @@ export class BuilderDatabaseService extends Service {
       },
       'Running deferred deployment checks',
     );
+    if (deployedBuilds.length === 0) {
+      this.recentAnnouncements.push({
+        pkgbase: event.pkgname,
+        targetRepo: event.target_repo,
+        announcedAt: Date.now(),
+      });
+    }
 
+    await this.runDeploymentChecks(deployedBuilds);
+  }
+
+  /**
+   * The manager can announce the deployment a few milliseconds before the
+   * builds.success event of the same build arrives. Such a build runs its
+   * checks at once, because no later announcement follows.
+   */
+  private deferDeploymentCheck(build: Partial<Build>, pkgbase: string, params: MoleculerBuildObject): void {
+    if (this.takeAnnouncement(pkgbase, params.target_repo)) {
+      this.pino.debug({ pkgbase, target_repo: params.target_repo }, 'Deployment already announced, running checks');
+      void this.runDeploymentChecks([build]).catch((err: unknown) => {
+        this.pino.error(`Deployment checks failed for ${pkgbase}: ${errorMessage(err)}`);
+      });
+
+      return;
+    }
+
+    this.pino.debug(
+      {
+        pkgname: params.pkgname,
+        target_repo: params.target_repo,
+        pendingChecks: this.pendingDeploymentChecks.length + 1,
+      },
+      'Queued build for deployment checks',
+    );
+    this.pendingDeploymentChecks.push({
+      build,
+      pkgbase,
+      pkgname: params.pkgname,
+      queuedAt: Date.now(),
+      targetRepo: params.target_repo,
+    });
+  }
+
+  private takeAnnouncement(pkgbase: string, targetRepo: string): boolean {
+    const now = Date.now();
+    this.recentAnnouncements = this.recentAnnouncements.filter(
+      (announcement) => now - announcement.announcedAt < PENDING_DEPLOYMENT_TIMEOUT_MS,
+    );
+    const index = this.recentAnnouncements.findIndex(
+      (announcement) => announcement.pkgbase === pkgbase && announcement.targetRepo === targetRepo,
+    );
+    if (index === -1) return false;
+
+    this.recentAnnouncements.splice(index, 1);
+
+    return true;
+  }
+
+  private async runDeploymentChecks(deployedBuilds: Partial<Build>[]): Promise<void> {
     try {
       await this.requestChaoticVersionsUpdate();
     } catch (err: unknown) {

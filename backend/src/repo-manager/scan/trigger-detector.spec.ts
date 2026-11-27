@@ -79,12 +79,13 @@ function createService(): TriggerDetector {
 function createMockService(): {
   service: TriggerDetector;
   analysisRepo: MockRepository<PackageElfAnalysis>;
+  packageRepo: MockRepository<Package>;
 } {
   const analysisRepo = createMockRepository<PackageElfAnalysis>({
     keyOf: (a) => `${a.pkgType}|${a.pkgId}|${a.version}`,
   });
-  const stubArchRepo = {} as unknown as Repository<ArchlinuxPackage>;
-  const stubPackageRepo = {} as unknown as Repository<Package>;
+  const archRepo = createMockRepository<ArchlinuxPackage>({ keyOf: (p) => String(p.id) });
+  const packageRepo = createMockRepository<Package>({ keyOf: (p) => String(p.id) });
   const stubPino = {
     trace: vi.fn(),
     debug: vi.fn(),
@@ -93,9 +94,9 @@ function createMockService(): {
     error: vi.fn(),
     fatal: vi.fn(),
   } as unknown as PinoLogger;
-  const service = new TriggerDetector(analysisRepo, stubArchRepo, stubPackageRepo, stubPino);
+  const service = new TriggerDetector(analysisRepo, archRepo, packageRepo, stubPino);
 
-  return { service, analysisRepo };
+  return { service, analysisRepo, packageRepo };
 }
 
 describe('consumerSymbolBreaksFor', () => {
@@ -738,11 +739,25 @@ describe('loadLatestChaoticAnalyses', () => {
       'neededSonames',
       'neededVersionNodes',
       'pkgId',
+      'pkgType',
       'pluginOf',
       'providedSonames',
       'scannedAt',
       'version',
     ]);
+  });
+
+  it('keeps the analysis of the current release after a pkgver downgrade', async () => {
+    const { service, analysisRepo, packageRepo } = createMockService();
+    packageRepo.seed([{ id: 7, version: '0.0.1', pkgrel: 1, bump: 0 } as Package]);
+    analysisRepo.seed([
+      makeChaoticAnalysis({ pkgId: 7, version: '5.1.1-5', providedSonames: ['libGKlib.so'] }),
+      makeChaoticAnalysis({ pkgId: 7, version: '0.0.1-1', providedSonames: ['libGKlib.so.0'] }),
+    ]);
+
+    const map = await service.loadLatestChaoticAnalyses([7]);
+
+    expect(map.get(7)?.providedSonames).toEqual(['libGKlib.so.0']);
   });
 
   it('queries in batches of 500 ids and still resolves every package', async () => {

@@ -48,7 +48,7 @@ function createDetector(seed: {
   arch: ArchlinuxPackage[];
   chaotic: Package[];
   analyses: PackageElfAnalysis[];
-  bumps?: { pkgId: number; timestamp: Date }[];
+  bumps?: { pkgId: number; timestamp: Date; details?: string[] }[];
 }) {
   const analyses = createMockRepository<PackageElfAnalysis>({ keyOf: (a) => `${a.pkgType}|${a.pkgId}|${a.version}` });
   const archPackages = createMockRepository<ArchlinuxPackage>({ keyOf: (p) => String(p.id) });
@@ -61,6 +61,12 @@ function createDetector(seed: {
     manager: {
       find: vi.fn(async (entity: unknown, options: { where: { pkg: { id: number }; timestamp: { _value: Date } } }) =>
         bumps.filter((bump) => bump.pkgId === options.where.pkg.id && bump.timestamp >= options.where.timestamp._value),
+      ),
+      findOne: vi.fn(
+        async (entity: unknown, options: { where: { pkg: { id: number } } }) =>
+          bumps
+            .filter((bump) => bump.pkgId === options.where.pkg.id)
+            .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())[0] ?? null,
       ),
     },
   });
@@ -147,7 +153,9 @@ describe('TriggerDetector.detectArchTriggers', () => {
   describe('a package that a change broke after its build', () => {
     const brokenSince = new Date('2026-09-10T00:00:00Z');
 
-    function missedBreakSeed(bumps: { pkgId: number; timestamp: Date }[]) {
+    const reasons = ['python 3.12 shipped but python is 3.13'];
+
+    function missedBreakSeed(bumps: { pkgId: number; timestamp: Date; details?: string[] }[]) {
       return {
         arch: [archPkg({ id: 1, pkgname: 'python', version: '3.13.1', pkgrel: 1 })],
         chaotic: [chaoticPkg({ id: 14, pkgname: 'python-tool' })],
@@ -156,7 +164,7 @@ describe('TriggerDetector.detectArchTriggers', () => {
             pkgId: 14,
             files: ['usr/lib/python3.12/site-packages/tool/__init__.py'],
             broken: true,
-            brokenReasons: ['python 3.12 shipped but python is 3.13'],
+            brokenReasons: reasons,
             brokenSince,
           }),
         ],
@@ -185,6 +193,26 @@ describe('TriggerDetector.detectArchTriggers', () => {
       seed.analyses[0].brokenSince = seed.analyses[0].scannedAt;
 
       expect((await createDetector(seed).detectArchTriggers(REPO_ID, [])).size).toBe(0);
+    });
+
+    it('gets no rebuild when a late scan of a release built after a bump shows the same reasons', async () => {
+      const seed = missedBreakSeed([{ pkgId: 14, timestamp: new Date('2026-08-31T00:00:00Z'), details: reasons }]);
+
+      expect((await createDetector(seed).detectArchTriggers(REPO_ID, [])).size).toBe(0);
+    });
+
+    it('gets a rebuild when the last bump had other reasons', async () => {
+      const seed = missedBreakSeed([
+        { pkgId: 14, timestamp: new Date('2026-08-31T00:00:00Z'), details: ['missing soname libfoo.so.1'] },
+      ]);
+
+      expect((await createDetector(seed).detectArchTriggers(REPO_ID, [])).size).toBe(1);
+    });
+
+    it('gets a rebuild when the release was scanned before the bump with the same reasons', async () => {
+      const seed = missedBreakSeed([{ pkgId: 14, timestamp: new Date('2026-09-02T00:00:00Z'), details: reasons }]);
+
+      expect((await createDetector(seed).detectArchTriggers(REPO_ID, [])).size).toBe(1);
     });
   });
 
