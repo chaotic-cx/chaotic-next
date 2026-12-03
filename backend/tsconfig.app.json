@@ -6,6 +6,6 @@
     "emitDecoratorMetadata": true,
     "target": "esnext"
   },
-  "exclude": ["src/**/*.spec.ts", "src/**/*.test.ts", "src/repo-manager/test"],
+  "exclude": ["src/**/*.spec.ts", "src/**/*.test.ts", "src/repo-manager/test", "src/diff-scan/test"],
   "include": ["src/**/*.ts"]
 }

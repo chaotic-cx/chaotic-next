@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { AurMaintainerSnapshot } from '@chaotic-next/backend/diff-scan/aur-maintainer-snapshot.entity';
 import { AurScanService } from '@chaotic-next/backend/diff-scan/aur-scan.service';
+import { snapshotResponse } from '@chaotic-next/backend/diff-scan/test/aur-snapshot';
 import { VirusTotalVerdict } from '@chaotic-next/backend/diff-scan/virus-total-verdict.entity';
 import { GitlabMergeRequestService } from '@chaotic-next/backend/gitlab/gitlab-merge-request.service';
 
@@ -44,6 +45,7 @@ function aurFetch(info: Record<string, unknown>, pkgbuild: string): Mock<typeof 
     if (url.includes('by=maintainer')) {
       const username = decodeURIComponent(url.split('arg=')[1] ?? '');
       const established = username === 'oldmaintainer';
+
       return jsonResponse({
         results: established
           ? [{ Name: `${username}-other`, FirstSubmitted: NOW_SECONDS - 5 * 365 * DAY_SECONDS, NumVotes: 40 }]
@@ -51,21 +53,10 @@ function aurFetch(info: Record<string, unknown>, pkgbuild: string): Mock<typeof 
       });
     }
 
-    // cgit renders attributes in single quotes; extractTreeEntries parses these links.
-    if (url.includes('/cgit/aur.git/tree')) {
-      return new Response(
-        "<a href='/cgit/aur.git/tree/PKGBUILD?h=evilpkg'>PKGBUILD</a>" +
-          "<a href='/cgit/aur.git/tree/helper.install?h=evilpkg'>helper.install</a>",
-        { status: 200, headers: { 'content-type': 'text/html' } },
-      );
-    }
-    if (url.endsWith('/PKGBUILD?h=evilpkg')) {
-      return new Response(pkgbuild, { status: 200, headers: { 'content-type': 'text/plain' } });
-    }
-    if (url.includes('helper.install')) {
-      return new Response('post_install() {\n  npm install atomic-lockfile\n}\n', {
-        status: 200,
-        headers: { 'content-type': 'text/plain' },
+    if (url.endsWith('/cgit/aur.git/snapshot/evilpkg.tar.gz')) {
+      return snapshotResponse('evilpkg', {
+        'PKGBUILD': pkgbuild,
+        'helper.install': 'post_install() {\n  npm install atomic-lockfile\n}\n',
       });
     }
     if (url.includes('payload.sh')) {
@@ -76,6 +67,7 @@ function aurFetch(info: Record<string, unknown>, pkgbuild: string): Mock<typeof 
       return jsonResponse({ data: { attributes: { status: 'completed', stats: VT_STATS } } });
     }
     if (url.includes('virustotal.com/api/v3/files/')) return new Response('unknown', { status: 404 });
+
     return new Response('not found', { status: 404 });
   });
 }
@@ -103,6 +95,7 @@ describe('AUR package scan (e2e, real PostgreSQL, mocked AUR and VirusTotal upst
       const url = String(input);
       const mocked =
         url.includes('aur.archlinux.org') || url.includes('evil.example') || url.includes('virustotal.com');
+
       return mocked ? fetchMock(input, init) : realFetch(input, init);
     });
 
@@ -260,6 +253,7 @@ describe('AUR package scan (e2e, real PostgreSQL, mocked AUR and VirusTotal upst
       vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url.includes('rpc/v5/search')) return jsonResponse({ results: [{ Name: 'paru' }, { Name: 'paru-git' }] });
+
         return realFetch(input, init);
       });
 

@@ -7,7 +7,7 @@ const languageOptions = {
   parser: tsParser,
   parserOptions: {
     projectService: {
-      allowDefaultProject: ['src/repo-manager/test/*.ts'],
+      allowDefaultProject: ['src/repo-manager/test/*.ts', 'src/diff-scan/test/*.ts'],
     },
     tsconfigRootDir: import.meta.dirname,
   },
