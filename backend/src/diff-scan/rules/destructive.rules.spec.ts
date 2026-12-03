@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DESTRUCTIVE_RULES } from './destructive.rules';
-import { addedOnlyDiff, makeChange, ruleById } from './test-support';
+import { addedOnlyDiff, firstHit, makeChange, ruleById } from './test-support';
 
 const rule = () => ruleById(DESTRUCTIVE_RULES, 'CAUR-DESTRUCTIVE');
 
@@ -15,12 +15,13 @@ describe('destructive rules', () => {
     ['dd if=/dev/zero of=/dev/sda bs=1M count=10'],
     ['wipefs -a /dev/sdb'],
   ])('flags %j in any file', (line) => {
-    expect(rule().check(makeChange(addedOnlyDiff([line])))).not.toBeNull();
+    expect(firstHit(rule(), makeChange(addedOnlyDiff([line])))).not.toBeNull();
   });
 
   it('does not flag packages that only ship a mkfs binary', () => {
     expect(
-      rule().check(
+      firstHit(
+        rule(),
         makeChange(addedOnlyDiff(['install -m 755 "newfs_hfs.tproj/newfs_hfs" "${pkgdir}/usr/bin/mkfs.hfsplus"'])),
       ),
     ).toBeNull();
@@ -30,12 +31,12 @@ describe('destructive rules', () => {
     const change = makeChange(addedOnlyDiff(['pre_upgrade() {', '  rm -r /tmp/cache', '}']), {
       new_path: 'foo/foo.install',
     });
-    expect(rule().check(change)).not.toBeNull();
+    expect(firstHit(rule(), change)).not.toBeNull();
 
     const relativeTarget = makeChange(addedOnlyDiff(['rm -rf build build2']), {
       new_path: 'foo/foo.install',
     });
-    expect(rule().check(relativeTarget)).not.toBeNull();
+    expect(firstHit(rule(), relativeTarget)).not.toBeNull();
   });
 
   it.each([
@@ -45,13 +46,13 @@ describe('destructive rules', () => {
     ['rm -r "$srcdir"/ leftovers'],
     ['rm /tmp/notes.txt'],
   ])('does not flag %j outside sensitive targets', (line) => {
-    expect(rule().check(makeChange(addedOnlyDiff([line])))).toBeNull();
+    expect(firstHit(rule(), makeChange(addedOnlyDiff([line])))).toBeNull();
   });
 
   it('does not flag destructive command examples inside documentation files', () => {
     const change = makeChange(addedOnlyDiff(['dd if=boot.img of=/dev/sdX bs=1M']), {
       new_path: 'flasher/README.md',
     });
-    expect(rule().check(change)).toBeNull();
+    expect(firstHit(rule(), change)).toBeNull();
   });
 });

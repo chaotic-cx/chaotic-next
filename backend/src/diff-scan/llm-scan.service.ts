@@ -1,4 +1,4 @@
-import { type DiffScanFinding } from '@chaotic-next/shared-lib';
+import { type DiffScanFinding, type DiffScanSeverity } from '@chaotic-next/shared-lib';
 import { type MergeRequestDiffSchema } from '@gitbeaker/core';
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -15,6 +15,7 @@ const DEFAULT_LLM_MODELS = [
 const TIMEOUT_MS = 30_000;
 const MAX_PROMPT_CHARS = 12_000;
 const MAX_CACHED_SCANS = 200;
+const SEVERITIES: readonly DiffScanSeverity[] = ['critical', 'warning', 'info'];
 
 const SYSTEM_PROMPT = `You are a malware analyst for Arch Linux PKGBUILDs. Check the PKGBUILD and diff for supply-chain attacks, hidden downloads, obfuscated bash, credential theft, persistence, or typosquatting. Reply ONLY as JSON array: [{"ruleId":"LLM-001","severity":"critical|warning|info","file":"path","line":123,"match":"snippet","note":"reason"}] or [] if clean. Keep match <200 chars.`;
 
@@ -169,7 +170,7 @@ export class LlmScanService {
         ({
           ruleId: finding.ruleId ?? 'LLM-001',
           ruleName: 'LLM scan',
-          severity: (finding.severity as DiffScanFinding['severity']) ?? 'warning',
+          severity: SEVERITIES.find((severity) => severity === finding.severity) ?? 'warning',
           description: 'AI-detected suspicious pattern',
           file: finding.file ?? diffs[0]?.new_path ?? 'PKGBUILD',
           line: finding.line,

@@ -2,10 +2,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { MergeRequestDiffSchema } from '@gitbeaker/core';
 import { describe, expect, it } from 'vitest';
-import { parsePkgbuild } from './pkgbuild';
 import { NETWORK_RULES } from './rules/network.rules';
 import { PROVENANCE_RULES } from './rules/provenance.rules';
-import { ruleById, addedOnlyDiff, makeChange } from './rules/test-support';
+import { ScannedFile } from './rules/scanned-file';
+import { addedOnlyDiff, firstHit, makeChange, ruleById } from './rules/test-support';
 import { srcinfoConsistencyHits } from './rules/srcinfo-consistency.rules';
 
 /**
@@ -37,11 +37,11 @@ describe('real-world AUR fixtures', () => {
     const changes = scannedPackage('floorp', ['PKGBUILD', '.SRCINFO']);
 
     it('does not report a SRCINFO mismatch for option-dependent depends/makedepends', () => {
-      expect(srcinfoConsistencyHits(changes)).toEqual([]);
+      expect(srcinfoConsistencyHits(ScannedFile.fromChanges(changes))).toEqual([]);
     });
 
     it('resolves all source entries including ${_runtime_commit::7}', () => {
-      const parsed = parsePkgbuild(changes[0] as MergeRequestDiffSchema);
+      const parsed = new ScannedFile(changes[0] as MergeRequestDiffSchema).pkgbuild;
       const entries = parsed?.entries ?? [];
       const raw = entries.map((entry) => entry.raw);
 
@@ -57,7 +57,7 @@ describe('real-world AUR fixtures', () => {
 
     it('stays silent on provenance findings', () => {
       for (const rule of PROVENANCE_RULES) {
-        expect(rule.check(changes[0] as MergeRequestDiffSchema)).toBeNull();
+        expect(firstHit(rule, changes[0] as MergeRequestDiffSchema)).toBeNull();
       }
     });
   });
@@ -66,7 +66,7 @@ describe('real-world AUR fixtures', () => {
     const changes = scannedPackage('shelly', ['PKGBUILD', '.SRCINFO']);
 
     it('resolves sources referencing the pkgname array', () => {
-      const parsed = parsePkgbuild(changes[0] as MergeRequestDiffSchema);
+      const parsed = new ScannedFile(changes[0] as MergeRequestDiffSchema).pkgbuild;
       expect(parsed?.entries[0]?.raw).toBe(
         'shelly-3.0.6.tar.gz::https://github.com/Seafoam-Labs/Shelly-ALPM/archive/v3.0.6.tar.gz',
       );
@@ -75,9 +75,9 @@ describe('real-world AUR fixtures', () => {
 
     it('does not report unresolvable sources or SRCINFO mismatches', () => {
       expect(
-        ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE').check(changes[0] as MergeRequestDiffSchema),
+        firstHit(ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE'), changes[0] as MergeRequestDiffSchema),
       ).toBeNull();
-      expect(srcinfoConsistencyHits(changes)).toEqual([]);
+      expect(srcinfoConsistencyHits(ScannedFile.fromChanges(changes))).toEqual([]);
     });
   });
 
@@ -85,19 +85,19 @@ describe('real-world AUR fixtures', () => {
     const changes = scannedPackage('litehtml0.9', ['PKGBUILD']);
 
     it('does not flag the plain-http url= homepage as unencrypted source', () => {
-      expect(ruleById(NETWORK_RULES, 'NET-001').check(changes[0] as MergeRequestDiffSchema)).toBeNull();
+      expect(firstHit(ruleById(NETWORK_RULES, 'NET-001'), changes[0] as MergeRequestDiffSchema)).toBeNull();
     });
 
     it('keeps treating an http source= entry as a finding', () => {
       const withHttpSource = makeChange(
         addedOnlyDiff(["url='http://www.example.com/'", 'source=("http://files.example/pkg.tar.gz")']),
       );
-      expect(ruleById(NETWORK_RULES, 'NET-001').check(withHttpSource)?.match).toContain('http://files.example');
+      expect(firstHit(ruleById(NETWORK_RULES, 'NET-001'), withHttpSource)?.match).toContain('http://files.example');
     });
 
     it('does not flag provenance for its github sources', () => {
       for (const rule of PROVENANCE_RULES) {
-        expect(rule.check(changes[0] as MergeRequestDiffSchema)).toBeNull();
+        expect(firstHit(rule, changes[0] as MergeRequestDiffSchema)).toBeNull();
       }
     });
   });
@@ -106,7 +106,7 @@ describe('real-world AUR fixtures', () => {
     const changes = scannedPackage('freeipa', ['PKGBUILD', '.SRCINFO']);
 
     it('resolves sources using ${pkgver//./-} pattern replacement', () => {
-      const parsed = parsePkgbuild(changes[0] as MergeRequestDiffSchema);
+      const parsed = new ScannedFile(changes[0] as MergeRequestDiffSchema).pkgbuild;
 
       expect(parsed?.entries.map((entry) => entry.raw)).toEqual([
         'https://codeberg.org/freeipa/freeipa/releases/download/release-4-13-3/freeipa-4.13.3.tar.gz',
@@ -119,9 +119,9 @@ describe('real-world AUR fixtures', () => {
 
     it('does not report unresolvable sources or SRCINFO source drift', () => {
       expect(
-        ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE').check(changes[0] as MergeRequestDiffSchema),
+        firstHit(ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE'), changes[0] as MergeRequestDiffSchema),
       ).toBeNull();
-      expect(srcinfoConsistencyHits(changes)).toEqual([]);
+      expect(srcinfoConsistencyHits(ScannedFile.fromChanges(changes))).toEqual([]);
     });
   });
 
@@ -129,7 +129,7 @@ describe('real-world AUR fixtures', () => {
     const changes = scannedPackage('linux-cachyos', ['PKGBUILD']);
 
     it('parses sources defined after helper functions and conditional blocks', () => {
-      const parsed = parsePkgbuild(changes[0] as MergeRequestDiffSchema);
+      const parsed = new ScannedFile(changes[0] as MergeRequestDiffSchema).pkgbuild;
       const entries = parsed?.entries ?? [];
 
       expect(entries.map((entry) => entry.raw)).toEqual([
@@ -142,7 +142,7 @@ describe('real-world AUR fixtures', () => {
 
     it('does not report unresolvable sources', () => {
       expect(
-        ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE').check(changes[0] as MergeRequestDiffSchema),
+        firstHit(ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE'), changes[0] as MergeRequestDiffSchema),
       ).toBeNull();
     });
   });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { parsePkgbuild, parseSrcinfoVariables, registerSrcinfoVariables } from './pkgbuild';
-import { makeChange } from './rules/test-support';
+import { parseSrcinfoVariables } from './pkgbuild';
+import { ScannedFile } from './rules/scanned-file';
+import { addedOnlyDiff, makeChange } from './rules/test-support';
 
 describe('parsePkgbuild', () => {
   it('resolves variables in source entries', () => {
@@ -14,13 +15,13 @@ describe('parsePkgbuild', () => {
       ].join('\n'),
     );
 
-    expect(parsePkgbuild(change)?.entries[0]?.raw).toBe('https://download.kde.org/stable/demo-1.0.tar.xz');
+    expect(new ScannedFile(change).pkgbuild?.entries[0]?.raw).toBe('https://download.kde.org/stable/demo-1.0.tar.xz');
   });
 
   it('keeps the raw entry when a variable cannot be resolved', () => {
     const change = makeChange(['@@ -0,0 +1,3 @@', '+pkgver=1.0', '+source=("$_undefined_var/file.tar.xz")'].join('\n'));
 
-    expect(parsePkgbuild(change)?.entries[0]?.raw).toBe('$_undefined_var/file.tar.xz');
+    expect(new ScannedFile(change).pkgbuild?.entries[0]?.raw).toBe('$_undefined_var/file.tar.xz');
   });
 
   it('resolves glob suffix strips like ${pkgver%.*} in source entries', () => {
@@ -34,7 +35,7 @@ describe('parsePkgbuild', () => {
       ].join('\n'),
     );
 
-    expect(parsePkgbuild(change)?.entries[0]?.url).toBe(
+    expect(new ScannedFile(change).pkgbuild?.entries[0]?.url).toBe(
       'https://github.com/archlinux/linux/releases/download/v7.2.2-arch1/linux-v7.2.2-arch1.patch.zst',
     );
   });
@@ -51,7 +52,7 @@ describe('parsePkgbuild', () => {
       ].join('\n'),
     );
 
-    expect(parsePkgbuild(change)?.entries[0]?.url).toBe('https://example.org/v7.2.2+arch1.tar.xz');
+    expect(new ScannedFile(change).pkgbuild?.entries[0]?.url).toBe('https://example.org/v7.2.2+arch1.tar.xz');
   });
 
   it('derives hosts from resolved sources so rules can see them', () => {
@@ -59,7 +60,7 @@ describe('parsePkgbuild', () => {
       ['@@ -0,0 +1,4 @@', '+pkgname=demo', '+url="https://kde.org/"', '+source=("$url/app.tar.xz")'].join('\n'),
     );
 
-    const parsed = parsePkgbuild(change);
+    const parsed = new ScannedFile(change).pkgbuild;
     expect(parsed?.entries[0]?.host).toBe('kde.org');
   });
 
@@ -74,7 +75,7 @@ describe('parsePkgbuild', () => {
       ].join('\n'),
     );
 
-    const entry = parsePkgbuild(change)?.entries[0];
+    const entry = new ScannedFile(change).pkgbuild?.entries[0];
     expect(entry?.fileName).toBe('demo-1.0.tar.xz');
     expect(entry?.url).toBe('https://download.example.org/releases/downloads/demo.tar.xz');
     expect(entry?.host).toBe('download.example.org');
@@ -90,7 +91,7 @@ describe('parsePkgbuild', () => {
       ].join('\n'),
     );
 
-    const entry = parsePkgbuild(change)?.entries[0];
+    const entry = new ScannedFile(change).pkgbuild?.entries[0];
     expect(entry?.fileName).toBe('runtime-fee6311.tar.gz');
     expect(entry?.raw).toBe(
       'runtime-fee6311.tar.gz::https://github.com/org/repo/archive/fee63112daf6ca7130c71997ce56fe381cdffcca.tar.gz',
@@ -107,7 +108,7 @@ describe('parsePkgbuild', () => {
       ].join('\n'),
     );
 
-    expect(parsePkgbuild(change)?.entries[0]?.raw).toBe('https://example.org/snapshots/daily-1039.tar.zst');
+    expect(new ScannedFile(change).pkgbuild?.entries[0]?.raw).toBe('https://example.org/snapshots/daily-1039.tar.zst');
   });
 
   it('uses the first element of pkgname arrays for ${pkgname}, as bash does', () => {
@@ -120,7 +121,7 @@ describe('parsePkgbuild', () => {
       ].join('\n'),
     );
 
-    const entry = parsePkgbuild(change)?.entries[0];
+    const entry = new ScannedFile(change).pkgbuild?.entries[0];
     expect(entry?.fileName).toBe('shelly-3.1.0.tar.gz');
     expect(entry?.url).toBe('https://github.com/org/repo/archive/v3.1.0.tar.gz');
   });
@@ -136,7 +137,7 @@ describe('parsePkgbuild', () => {
       ].join('\n'),
     );
 
-    expect(parsePkgbuild(change)?.entries[0]?.raw).toBe('https://files.example/demo-2.0.zip');
+    expect(new ScannedFile(change).pkgbuild?.entries[0]?.raw).toBe('https://files.example/demo-2.0.zip');
   });
 
   it("does not split filename::url at the '::' inside an unresolved ${var::n}", () => {
@@ -146,7 +147,7 @@ describe('parsePkgbuild', () => {
       ),
     );
 
-    const entry = parsePkgbuild(change)?.entries[0];
+    const entry = new ScannedFile(change).pkgbuild?.entries[0];
     expect(entry?.fileName).toBe('${_commit::7}.tar.gz');
     expect(entry?.url).toBe('https://f.org/x');
   });
@@ -161,7 +162,7 @@ describe('parsePkgbuild', () => {
       ].join('\n'),
     );
 
-    const entries = parsePkgbuild(change)?.entries ?? [];
+    const entries = new ScannedFile(change).pkgbuild?.entries ?? [];
     expect(entries[0]?.raw).toBe(
       'https://codeberg.org/freeipa/freeipa/releases/download/release-4-13-3/freeipa-4.13.3.tar.gz',
     );
@@ -178,7 +179,7 @@ describe('parsePkgbuild', () => {
         '+source=("https://files.example/${_name/pkg-tool/pkg}" "${_name#pkg-}.tar.gz" "archive/${_name%-tool}.zip")',
       ].join('\n'),
     );
-    const entries = parsePkgbuild(change)?.entries.map((entry) => entry.raw) ?? [];
+    const entries = new ScannedFile(change).pkgbuild?.entries.map((entry) => entry.raw) ?? [];
 
     expect(entries).toEqual(['https://files.example/pkg', 'tool.tar.gz', 'archive/pkg.zip']);
   });
@@ -188,7 +189,7 @@ describe('parsePkgbuild', () => {
       ['@@ -0,0 +1,2 @@', '+_tag=v1', '+source=("https://files.example/${_tag//*/x}.tar.gz")'].join('\n'),
     );
 
-    expect(parsePkgbuild(change)?.entries[0]?.raw).toBe('https://files.example/${_tag//*/x}.tar.gz');
+    expect(new ScannedFile(change).pkgbuild?.entries[0]?.raw).toBe('https://files.example/${_tag//*/x}.tar.gz');
   });
 
   it('ignores variables assigned inside function bodies', () => {
@@ -201,7 +202,7 @@ describe('parsePkgbuild', () => {
         '+source=("https://files.example/$pkgname-$pkgver.zip")',
       ].join('\n'),
     );
-    const parsed = parsePkgbuild(change);
+    const parsed = new ScannedFile(change).pkgbuild;
 
     expect(parsed?.vars.get('pkgver')).toBeUndefined();
     expect(parsed?.entries[0]?.raw).toContain('$pkgver');
@@ -220,7 +221,7 @@ describe('SRCINFO variable resolution', () => {
       ].join('\n'),
       { new_path: 'demo/.SRCINFO', old_path: 'demo/.SRCINFO' },
     );
-    const vars = parseSrcinfoVariables(change);
+    const vars = parseSrcinfoVariables(new ScannedFile(change).visibleLines.map((line) => line.text));
 
     expect(vars.get('pkgver')).toBe('1.0');
     expect(vars.get('url')).toBe('https://github.com/example/demo');
@@ -252,10 +253,9 @@ describe('SRCINFO variable resolution', () => {
       { new_path: 'demo/.SRCINFO', old_path: 'demo/.SRCINFO' },
     );
 
-    expect(parsePkgbuild(pkgbuild)?.entries[0]?.host).toBeNull();
+    expect(new ScannedFile(pkgbuild).pkgbuild?.entries[0]?.host).toBeNull();
 
-    registerSrcinfoVariables(pkgbuild, parseSrcinfoVariables(srcinfo));
-    const parsed = parsePkgbuild(pkgbuild);
+    const parsed = ScannedFile.fromChanges([pkgbuild, srcinfo])[0].pkgbuild;
     expect(parsed?.entries[0]?.host).toBe('github.com');
     expect(parsed?.urlHost).toBe('github.com');
   });
@@ -270,9 +270,62 @@ describe('SRCINFO variable resolution', () => {
       { new_path: 'demo/.SRCINFO', old_path: 'demo/.SRCINFO' },
     );
 
-    registerSrcinfoVariables(pkgbuild, parseSrcinfoVariables(srcinfo));
-    const parsed = parsePkgbuild(pkgbuild);
+    const parsed = ScannedFile.fromChanges([pkgbuild, srcinfo])[0].pkgbuild;
     expect(parsed?.vars.get('url')).toBe('https://own.example.org/');
     expect(parsed?.urlHost).toBe('own.example.org');
+  });
+});
+
+describe('isBuildStepLine', () => {
+  const pkgbuild = ['pkgname=foo', 'build() {', '  make', '}', 'sudo id'];
+
+  it.each([
+    { place: 'a PKGBUILD function body', path: 'foo/PKGBUILD', lines: pkgbuild, line: 3, expected: true },
+    {
+      place: 'PKGBUILD global scope after a function',
+      path: 'foo/PKGBUILD',
+      lines: pkgbuild,
+      line: 5,
+      expected: false,
+    },
+    {
+      place: 'an install scriptlet',
+      path: 'foo/foo.install',
+      lines: ['post_install() {', '  id', '}'],
+      line: 2,
+      expected: false,
+    },
+    { place: 'a shipped helper script', path: 'foo/wrapper.sh', lines: ['exec foo'], line: 1, expected: true },
+  ])('classifies $place', ({ path, lines, line, expected }) => {
+    expect(new ScannedFile(makeChange(addedOnlyDiff(lines), { new_path: path })).isBuildStepLine(line)).toBe(expected);
+  });
+
+  it.each([
+    ['a one-line function', ['_x() { :; }', 'sudo id']],
+    ['a one-line function that prints a brace', ['_x() { echo "{"; }', 'sudo id']],
+    ['a one-line subshell function', ['_x() (:)', 'sudo id']],
+    ['a function with an indented closing brace', ['_x() {', '  :', '  }', 'sudo id']],
+    ['a one-line body below its header', ['_x()', '{ :; }', 'sudo id']],
+    ['the closing brace on the same line', ['_x() {', '  :', '}; sudo id']],
+  ])('treats code after %s as global scope', (label, lines) => {
+    const change = makeChange(addedOnlyDiff(lines), { new_path: 'foo/PKGBUILD' });
+
+    expect(new ScannedFile(change).isBuildStepLine(lines.length)).toBe(false);
+  });
+
+  it.each([
+    ['a nested block', ['build() {', '  {', '    :', '  }', '  sudo id', '}']],
+    ['a multi-line quoted script', ['build() {', "  awk '/x/ {", '    print', "  }' file", '  sudo id', '}']],
+    ['a parameter expansion', ['build()', '{', '  cd ${srcdir}', '  : "${x}"', '  sudo id', '}']],
+  ])('keeps the function open after %s', (label, lines) => {
+    const change = makeChange(addedOnlyDiff(lines), { new_path: 'foo/PKGBUILD' });
+
+    expect(new ScannedFile(change).isBuildStepLine(lines.length - 1)).toBe(true);
+  });
+
+  it('treats a PKGBUILD hunk that starts inside a function as not a build step', () => {
+    const change = makeChange(['@@ -10,1 +10,2 @@', '   make', '+  sudo id'].join('\n'), { new_path: 'foo/PKGBUILD' });
+
+    expect(new ScannedFile(change).isBuildStepLine(11)).toBe(false);
   });
 });

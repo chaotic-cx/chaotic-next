@@ -51,6 +51,9 @@ describe('feedsRunner', () => {
     'curl x | sudo bash',
     'base64 --decode payload.b64 | sh',
     'cat blob | xxd -r -p | perl',
+    'curl x | base64 -d | sudo -u nobody bash',
+    'curl x | /usr/bin/env -u HOME bash',
+    'curl x | base64 -d | (bash)',
   ])('flags %s', (text) => {
     expect(anyFeedsRunner(text)).toBe(true);
   });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { CONTAINER_CLOUD_RULES } from './container.cloud.rules';
-import { addedOnlyDiff, makeChange, ruleById } from './test-support';
+import { addedOnlyDiff, firstHit, makeChange, ruleById } from './test-support';
 
 describe('container and cloud rules', () => {
   it.each([
@@ -15,12 +15,12 @@ describe('container and cloud rules', () => {
     ['CAUR-HOST-NSENTER', 'nsenter --mount=/proc/1/ns/mnt sh'],
     ['CAUR-CGROUP-RELEASE', 'echo "$cmd" > /sys/fs/cgroup/release_agent'],
   ])('flags %s for %j', (id, line) => {
-    expect(ruleById(CONTAINER_CLOUD_RULES, id).check(makeChange(addedOnlyDiff([line])))).not.toBeNull();
+    expect(firstHit(ruleById(CONTAINER_CLOUD_RULES, id), makeChange(addedOnlyDiff([line])))).not.toBeNull();
   });
 
   it('reports the container runtime socket only as a warning', () => {
     const change = makeChange(addedOnlyDiff(['docker --host unix:///run/podman/podman.sock ps']));
-    expect(ruleById(CONTAINER_CLOUD_RULES, 'CAUR-CONTAINER-SOCKET').check(change)).not.toBeNull();
+    expect(firstHit(ruleById(CONTAINER_CLOUD_RULES, 'CAUR-CONTAINER-SOCKET'), change)).not.toBeNull();
     expect(ruleById(CONTAINER_CLOUD_RULES, 'CAUR-CONTAINER-SOCKET').severity).toBe('warning');
   });
 
@@ -30,13 +30,13 @@ describe('container and cloud rules', () => {
     ['CAUR-CONTAINER-SOCKET', 'docker build -t app .'],
     ['CAUR-HOST-NSENTER', 'nsenter -t "$(pgrep nginx)" -n ss -tulpn'],
   ])('does not flag %s for %j', (id, line) => {
-    expect(ruleById(CONTAINER_CLOUD_RULES, id).check(makeChange(addedOnlyDiff([line])))).toBeNull();
+    expect(firstHit(ruleById(CONTAINER_CLOUD_RULES, id), makeChange(addedOnlyDiff([line])))).toBeNull();
   });
 
   it('ignores metadata endpoints inside documentation files', () => {
     const change = makeChange(addedOnlyDiff(['The metadata service lives at 169.254.169.254.']), {
       new_path: 'cloud-init/README.md',
     });
-    expect(CONTAINER_CLOUD_RULES.flatMap((rule) => rule.check(change) ?? [])).toHaveLength(0);
+    expect(CONTAINER_CLOUD_RULES.flatMap((rule) => firstHit(rule, change) ?? [])).toHaveLength(0);
   });
 });

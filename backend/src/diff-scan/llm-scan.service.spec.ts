@@ -61,6 +61,14 @@ describe('LlmScanService', () => {
     expect(await scan(`${sharedStart}evil`)).toEqual(['curl | bash']);
   });
 
+  it('reports an unknown severity as a warning, because it cannot be scored', async () => {
+    fetchMock.mockResolvedValueOnce(reply([{ ...FINDING, severity: 'Critical' }]));
+    const pending = service.scan(diffOf('+curl | bash'));
+    await vi.runAllTimersAsync();
+
+    expect((await pending)[0]?.severity).toBe('warning');
+  });
+
   it('reuses the result for the same diff', async () => {
     fetchMock.mockResolvedValueOnce(reply([FINDING]));
 

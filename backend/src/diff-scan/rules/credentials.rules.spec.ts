@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { CREDENTIAL_RULES } from './credentials.rules';
-import { addedOnlyDiff, makeChange, ruleById } from './test-support';
+import { addedOnlyDiff, firstHit, makeChange, ruleById } from './test-support';
 
 describe('credential rules', () => {
   it.each([
@@ -13,11 +13,26 @@ describe('credential rules', () => {
     ['BROWSER-002', 'cp "Login Data" /tmp/logins'],
     ['WALLET-001', 'find ~ -name wallet.dat -exec cp {} /tmp \\;'],
   ])('flags %s for %j', (id, line) => {
-    expect(ruleById(CREDENTIAL_RULES, id).check(makeChange(addedOnlyDiff([line])))).not.toBeNull();
+    expect(firstHit(ruleById(CREDENTIAL_RULES, id), makeChange(addedOnlyDiff([line])))).not.toBeNull();
   });
+
+  it.each([
+    "url='https://swarm.ethereum.org/'",
+    '<id>org.bitcoincore.bitcoin-qt</id>',
+    'echo "Enabling SSL..." # https://en.bitcoin.it/wiki/Enabling_SSL',
+  ])('does not flag wallet names outside a dot-directory path in %j', (line) => {
+    expect(firstHit(ruleById(CREDENTIAL_RULES, 'WALLET-001'), makeChange(addedOnlyDiff([line])))).toBeNull();
+  });
+
+  it.each(['tar czf /tmp/w.tgz "$HOME"/.electrum', 'cp -r ~/.ethereum/keystore /tmp'])(
+    'flags wallet dot-directories in %j',
+    (line) => {
+      expect(firstHit(ruleById(CREDENTIAL_RULES, 'WALLET-001'), makeChange(addedOnlyDiff([line])))).not.toBeNull();
+    },
+  );
 
   it('does not flag unrelated home directory access', () => {
     const change = makeChange(addedOnlyDiff(['install -Dm644 foo.conf ~/.config/foo/config.conf']));
-    expect(CREDENTIAL_RULES.flatMap((rule) => rule.check(change) ?? [])).toHaveLength(0);
+    expect(CREDENTIAL_RULES.flatMap((rule) => firstHit(rule, change) ?? [])).toHaveLength(0);
   });
 });

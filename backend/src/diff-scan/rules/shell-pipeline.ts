@@ -1,4 +1,5 @@
 import { posix } from 'node:path';
+import { substitutionCloseIndex } from './shell-text';
 
 export interface PipelineStage {
   command: string;
@@ -14,6 +15,17 @@ const ASSIGNMENT_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const REDIRECTION = /^\d*[<>]/;
 /** Commands that run the next word as the real command. Their own flags are skipped. */
 const COMMAND_WRAPPERS = new Set(['command', 'doas', 'env', 'exec', 'nohup', 'sudo', 'time']);
+
+/**
+ * Wrapper options that take a separate value, so the value is not the command.
+ */
+const WRAPPER_VALUE_OPTIONS = new Map<string, ReadonlySet<string>>([
+  ['doas', new Set(['-C', '-u'])],
+  ['env', new Set(['-C', '-u', '--chdir', '--unset'])],
+  ['exec', new Set(['-a'])],
+  ['sudo', new Set(['-C', '-D', '-R', '-T', '-U', '-g', '-h', '-p', '-r', '-t', '-u', '--group', '--user'])],
+  ['time', new Set(['-f', '-o'])],
+]);
 
 const DOWNLOADERS = new Set(['curl', 'nc', 'ncat', 'socat', 'wget']);
 
@@ -153,15 +165,18 @@ function parseStage(text: string): PipelineStage | null {
   const words = text
     .trim()
     .split(/\s+/)
-    .filter((word) => word !== '')
-    .map((word) => word.replace(/["']/g, ''));
+    .map((word) => word.replace(/["'()]/g, ''))
+    .filter((word) => word !== '');
 
   let index = 0;
   while (index < words.length && ASSIGNMENT_PREFIX.test(words[index])) index++;
 
-  while (index < words.length && COMMAND_WRAPPERS.has(words[index])) {
+  while (index < words.length && COMMAND_WRAPPERS.has(posix.basename(words[index]))) {
+    const valueOptions = WRAPPER_VALUE_OPTIONS.get(posix.basename(words[index]));
     index++;
-    while (index < words.length && (words[index].startsWith('-') || ASSIGNMENT_PREFIX.test(words[index]))) index++;
+    while (index < words.length && (words[index].startsWith('-') || ASSIGNMENT_PREFIX.test(words[index]))) {
+      index += valueOptions?.has(words[index]) ? 2 : 1;
+    }
   }
 
   const command = words[index];
@@ -292,27 +307,4 @@ class TopLevelSplitter {
 /** `2>&1`, `&>file` and `>&2` use `&` as part of a redirection, not as a list operator. */
 function isRedirectionAmpersand(text: string, index: number): boolean {
   return text[index - 1] === '>' || text[index - 1] === '<' || text[index + 1] === '>';
-}
-
-/** Returns the index of the closing character when a substitution opens at `index`, otherwise null. */
-function substitutionCloseIndex(text: string, index: number): number | null {
-  const char = text[index];
-  const next = text[index + 1];
-
-  if (char === '`') {
-    const close = text.indexOf('`', index + 1);
-    return close === -1 ? text.length : close;
-  }
-
-  const opensParenthesis = next === '(' && (char === '$' || char === '<' || char === '>');
-  if (!opensParenthesis) return null;
-
-  let depth = 0;
-  for (let cursor = index + 1; cursor < text.length; cursor++) {
-    if (text[cursor] === '(') depth++;
-    else if (text[cursor] === ')') depth--;
-    if (depth === 0) return cursor;
-  }
-
-  return text.length;
 }

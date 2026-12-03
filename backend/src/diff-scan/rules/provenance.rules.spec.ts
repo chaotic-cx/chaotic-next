@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { PROVENANCE_RULES } from './provenance.rules';
-import { makeChange, ruleById } from './test-support';
+import { addedOnlyDiff, firstHit, makeChange, ruleById } from './test-support';
 
 describe('provenance rules', () => {
   it('flags VCS sources outside reputable forges', () => {
@@ -14,7 +14,7 @@ describe('provenance rules', () => {
         ' )',
       ].join('\n'),
     );
-    expect(ruleById(PROVENANCE_RULES, 'SRC-001').check(change)?.note).toContain('git.somewhere-odd.example');
+    expect(firstHit(ruleById(PROVENANCE_RULES, 'SRC-001'), change)?.note).toContain('git.somewhere-odd.example');
   });
 
   it('accepts reputable git sources with an unrelated url=', () => {
@@ -27,14 +27,14 @@ describe('provenance rules', () => {
         ' )',
       ].join('\n'),
     );
-    expect(PROVENANCE_RULES.flatMap((rule) => rule.check(change) ?? [])).toHaveLength(0);
+    expect(PROVENANCE_RULES.flatMap((rule) => firstHit(rule, change) ?? [])).toHaveLength(0);
   });
 
   it('flags sources on generic file hosts', () => {
     const change = makeChange(
       ['@@ -10,7 +10,8 @@', ' source=(', '+  "https://cdn.example.netlify.app/payload"', ' )'].join('\n'),
     );
-    expect(ruleById(PROVENANCE_RULES, 'SRC-002').check(change)).not.toBeNull();
+    expect(firstHit(ruleById(PROVENANCE_RULES, 'SRC-002'), change)).not.toBeNull();
   });
 
   it('flags source hosts unrelated to the url= upstream (CHAOS-RAT pattern)', () => {
@@ -48,7 +48,7 @@ describe('provenance rules', () => {
         ' )',
       ].join('\n'),
     );
-    const hit = ruleById(PROVENANCE_RULES, 'SRC-003').check(change);
+    const hit = firstHit(ruleById(PROVENANCE_RULES, 'SRC-003'), change);
     expect(hit).not.toBeNull();
     expect(hit?.line).toBe(14);
   });
@@ -64,7 +64,7 @@ describe('provenance rules', () => {
         ' )',
       ].join('\n'),
     );
-    expect(ruleById(PROVENANCE_RULES, 'SRC-003').check(change)).toBeNull();
+    expect(firstHit(ruleById(PROVENANCE_RULES, 'SRC-003'), change)).toBeNull();
   });
 
   it('reports the line of a variable-resolved source entry', () => {
@@ -77,7 +77,7 @@ describe('provenance rules', () => {
         '+source=("https://dev.gentoo.org/~someone/mozilla/patchsets/$_gentoo")',
       ].join('\n'),
     );
-    const hit = ruleById(PROVENANCE_RULES, 'SRC-003').check(change);
+    const hit = firstHit(ruleById(PROVENANCE_RULES, 'SRC-003'), change);
     expect(hit?.line).toBe(4);
   });
 
@@ -85,7 +85,7 @@ describe('provenance rules', () => {
     const change = makeChange(
       ['@@ -50,3 +50,4 @@', ' source=(', '+  "https://some-personal-site.example/fix.patch"', ' )'].join('\n'),
     );
-    expect(ruleById(PROVENANCE_RULES, 'SRC-003').check(change)).toBeNull();
+    expect(firstHit(ruleById(PROVENANCE_RULES, 'SRC-003'), change)).toBeNull();
   });
 
   it('ignores source-like arrays outside PKGBUILDs', () => {
@@ -95,7 +95,7 @@ describe('provenance rules', () => {
       ),
       { new_path: 'foo/build.sh' },
     );
-    expect(PROVENANCE_RULES.flatMap((rule) => rule.check(change) ?? [])).toHaveLength(0);
+    expect(PROVENANCE_RULES.flatMap((rule) => firstHit(rule, change) ?? [])).toHaveLength(0);
   });
 
   it('flags sources whose host stays hidden behind unresolvable variables', () => {
@@ -107,7 +107,7 @@ describe('provenance rules', () => {
         '+_tag=$(git describe --tags)',
       ].join('\n'),
     );
-    const hit = ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE').check(change);
+    const hit = firstHit(ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE'), change);
     expect(hit).not.toBeNull();
     expect(hit?.note).toContain('unresolved');
   });
@@ -121,7 +121,7 @@ describe('provenance rules', () => {
         '+source=("https://dev.gentoo.org/~someone/mozilla/patchsets/$_gentoo")',
       ].join('\n'),
     );
-    expect(ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE').check(change)).toBeNull();
+    expect(firstHit(ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE'), change)).toBeNull();
   });
 
   it('does not flag a release tarball whose url= declaration sits outside the diff window', () => {
@@ -143,7 +143,7 @@ describe('provenance rules', () => {
         "+sha256sums=('3017cc606b3a3a086fd8719508d9bd9a5339eb4046d4cd7093494f39410f7e4d')",
       ].join('\n'),
     );
-    expect(ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE').check(change)).toBeNull();
+    expect(firstHit(ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE'), change)).toBeNull();
   });
 
   it('still flags sources with an unknown local variable', () => {
@@ -155,7 +155,7 @@ describe('provenance rules', () => {
         '+_tag=$(git describe --tags)',
       ].join('\n'),
     );
-    const hit = ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE').check(change);
+    const hit = firstHit(ruleById(PROVENANCE_RULES, 'CAUR-UNRESOLVED-SOURCE'), change);
     expect(hit?.note).toContain('unresolved');
   });
 });
@@ -169,7 +169,7 @@ describe('SRC-004 checksum rule', () => {
         '\n',
       ),
     );
-    expect(checksumRule().check(change)?.note).toContain('no checksum array');
+    expect(firstHit(checksumRule(), change)?.note).toContain('no checksum array');
   });
 
   it('flags sources verified only by a weak checksum', () => {
@@ -181,7 +181,7 @@ describe('SRC-004 checksum rule', () => {
         "+md5sums=('d41d8cd98f00b204e9800998ecf8427e')",
       ].join('\n'),
     );
-    expect(checksumRule().check(change)?.note).toContain('weak checksums');
+    expect(firstHit(checksumRule(), change)?.note).toContain('weak checksums');
   });
 
   it('flags SKIP checksums on downloadable sources', () => {
@@ -193,7 +193,7 @@ describe('SRC-004 checksum rule', () => {
         "+sha256sums=('SKIP')",
       ].join('\n'),
     );
-    expect(checksumRule().check(change)?.note).toContain('is SKIP');
+    expect(firstHit(checksumRule(), change)?.note).toContain('is SKIP');
   });
 
   it('accepts SKIP checksums that only cover VCS sources', () => {
@@ -205,7 +205,7 @@ describe('SRC-004 checksum rule', () => {
         "+sha256sums=('SKIP' 'd41d8cd98f00b204e9800998ecf8427ed41d8cd98f00b204e9800998ecf8427e')",
       ].join('\n'),
     );
-    expect(checksumRule().check(change)).toBeNull();
+    expect(firstHit(checksumRule(), change)).toBeNull();
   });
 
   it('accepts SKIP checksums on commit-pinned archive sources', () => {
@@ -217,7 +217,7 @@ describe('SRC-004 checksum rule', () => {
         "+sha256sums=('SKIP')",
       ].join('\n'),
     );
-    expect(checksumRule().check(change)).toBeNull();
+    expect(firstHit(checksumRule(), change)).toBeNull();
   });
 
   it('accepts fully verified sources', () => {
@@ -229,6 +229,20 @@ describe('SRC-004 checksum rule', () => {
         "+sha256sums=('d41d8cd98f00b204e9800998ecf8427ed41d8cd98f00b204e9800998ecf8427e')",
       ].join('\n'),
     );
-    expect(checksumRule().check(change)).toBeNull();
+    expect(firstHit(checksumRule(), change)).toBeNull();
+  });
+
+  it.each([
+    ["sha1sums=('aa' 'bb')", 'a.tar.gz', 'weak checksums (sha1sums)'],
+    ["sha256sums=('aa' 'SKIP')", 'b.tar.gz', '"b.tar.gz" is SKIP'],
+  ])('points SRC-004 at the affected source for %j', (sums, match, note) => {
+    const change = makeChange(
+      addedOnlyDiff(['source=("https://example.org/a.tar.gz" "https://example.org/b.tar.gz")', sums]),
+    );
+
+    const hit = firstHit(ruleById(PROVENANCE_RULES, 'SRC-004'), change);
+
+    expect(hit?.match).toContain(match);
+    expect(hit?.note).toContain(note);
   });
 });

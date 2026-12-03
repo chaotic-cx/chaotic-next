@@ -1,7 +1,6 @@
 import { type ArchlinuxPackage } from '../repo-manager/repo-manager.entity';
-import { parsePkgbuild } from './pkgbuild';
+import { type ScannedFile } from './rules/scanned-file';
 import { type DiffScanFinding } from '@chaotic-next/shared-lib';
-import { type MergeRequestDiffSchema } from '@gitbeaker/core';
 import { type Repository } from 'typeorm';
 
 const NAMES_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -31,10 +30,10 @@ let namesCache: NamesCache | null = null;
  * suffixes/prefixes do not count.
  */
 export async function findTyposquatFinding(
-  change: MergeRequestDiffSchema,
+  file: ScannedFile,
   archRepo?: Repository<ArchlinuxPackage>,
 ): Promise<DiffScanFinding | null> {
-  const pkgName = parsePkgbuild(change)?.vars.get('pkgname');
+  const pkgName = file.pkgbuild?.vars.get('pkgname');
   if (!pkgName) return null;
 
   const knownNames = await loadKnownNames(archRepo);
@@ -46,8 +45,9 @@ export async function findTyposquatFinding(
     ruleName: 'Possible impersonation of an official package',
     severity: 'warning',
     description: `Package name "${pkgName}" closely resembles official package "${match.knownName}" (edit distance ${match.distance}), a common malware impersonation trick.`,
-    file: change.new_path,
+    file: file.path,
     match: `pkgname=${pkgName}`,
+    informational: true,
   };
 }
 
@@ -58,13 +58,13 @@ async function loadKnownNames(archRepo?: Repository<ArchlinuxPackage>): Promise<
   const rows = await archRepo.find({ select: { pkgname: true } });
   const names = new Set(rows.map((row) => row.pkgname));
   namesCache = { names, fetchedAt: Date.now() };
+
   return names;
 }
 
 export function closestKnownName(pkgName: string, knownNames: ReadonlySet<string>): TyposquatMatch | null {
   const normalized = normalizePackageName(pkgName);
   let best: TyposquatMatch | null = null;
-
   for (const knownName of knownNames) {
     const knownNormalized = normalizePackageName(knownName);
     if (knownNormalized === normalized || knownNormalized.length === 0) continue;
@@ -80,6 +80,7 @@ export function closestKnownName(pkgName: string, knownNames: ReadonlySet<string
       best = { knownName, distance };
     }
   }
+
   return best;
 }
 
@@ -91,6 +92,7 @@ export function normalizePackageName(name: string): string {
       break;
     }
   }
+
   let strippedSuffix = true;
   while (strippedSuffix) {
     strippedSuffix = false;
@@ -102,6 +104,7 @@ export function normalizePackageName(name: string): string {
       }
     }
   }
+
   return normalized;
 }
 
@@ -112,6 +115,7 @@ function boundedEditDistance(left: string, right: string, maxDistance: number): 
 
   let previousRow: number[] = [];
   for (let index = 0; index <= right.length; index++) previousRow.push(index);
+
   for (let i = 1; i <= left.length; i++) {
     const currentRow = [i];
     let rowMinimum = i;
@@ -121,9 +125,12 @@ function boundedEditDistance(left: string, right: string, maxDistance: number): 
       currentRow.push(value);
       rowMinimum = Math.min(rowMinimum, value);
     }
+
     if (rowMinimum > maxDistance) return null;
+
     previousRow = currentRow;
   }
+
   const distance = previousRow[right.length];
   return distance <= maxDistance ? distance : null;
 }

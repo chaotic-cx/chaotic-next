@@ -1,24 +1,18 @@
-import { FUNCTION_BODY_END, FUNCTION_DEFINITION, parsePkgbuild } from '../pkgbuild';
-import {
-  deobfuscateLine,
-  isCommentLine,
-  isInScope,
-  maskedVisibleLines,
-  type ScannableLine,
-  scannableLines,
-} from './diff-utils';
-import { listRule, regexRule, type Rule, type RuleHit } from './rule';
-import { sendsToNetwork, shellPipelines } from './shell-pipeline';
+import { posix } from 'node:path';
+import { entryHits, lineHits, listRule, regexRule, type Rule, type RuleHit } from './rule';
+import { type ScannedLine } from './scanned-line';
+import { type Pipeline, type PipelineStage, sendsToNetwork } from './shell-pipeline';
+import { functionRegions } from './shell-text';
 
 const SHORTENER_HOSTS = ['bit.ly', 'cutt.ly', 'goo.gl', 'is.gd', 'rb.gy', 't.co', 'tinyurl.com'];
 const DDNS_HOSTS = ['ddns.net', 'duckdns.org', 'hopto.org', 'no-ip.com', 'no-ip.org', 'serveo.net', 'zapto.org'];
 
-// HaGeZi's DNS blocklists, refreshed on first scan and then memoized.
+// HaGeZi's DNS blocklists, refreshed by remoteDataLoader.
 const SHORTENER_BLOCKLIST_URL =
   'https://raw.githubusercontent.com/hagezi/dns-blocklists/refs/heads/main/dnsmasq/urlshortener.txt';
 const DDNS_BLOCKLIST_URL = 'https://raw.githubusercontent.com/hagezi/dns-blocklists/refs/heads/main/dnsmasq/dyndns.txt';
 
-// abuse.ch's live malware-host feed; refreshed on first scan and then memoized.
+// abuse.ch's live malware-host feed, refreshed by remoteDataLoader.
 const MALWARE_HOST_BLOCKLIST_URL = 'https://urlhaus.abuse.ch/downloads/hostfile/';
 
 /** Parses a dnsmasq blocklist ("local=/host/") into the bare host list it blocks. */
@@ -84,63 +78,37 @@ const SENSITIVE_READ = new RegExp(
     /\.electrum\b|wallet\.dat|\.config\/Exodus|\.ethereum\b|\.bitcoin\b/.source,
   ].join('|'),
 );
-const ONE_LINE_FUNCTION = /\{.*\}\s*$/;
-/** Line numbers start at 1, so 0 can key the top-level region. */
-const TOP_LEVEL_REGION = 0;
 /** Network sends that do not show up as a shell command. */
 const NETWORK_API =
   /\/dev\/(?:tcp|udp)\/|\burllib\b|\brequests\.(?:get|post|put)\s*\(|\bsocket\.socket\s*\(|\bhttp\.client\b/;
 
-function streamsToNetwork(text: string, sensitive: boolean): boolean {
-  return shellPipelines(text).some((pipeline) => {
-    const sourceIndex = pipeline.findIndex(
-      (stage) => ARCHIVE_TOOLS.has(stage.command) || (sensitive && FILE_TOOLS.has(stage.command)),
-    );
-    return sourceIndex !== -1 && pipeline.slice(sourceIndex + 1).some(sendsToNetwork);
-  });
-}
-
-function sendsData(text: string): boolean {
-  return [text, deobfuscateLine(text)].some(
-    (variant) => NETWORK_API.test(variant) || shellPipelines(variant).some((pipeline) => pipeline.some(sendsToNetwork)),
-  );
-}
-
-function readsSensitive(text: string): boolean {
-  return SENSITIVE_READ.test(text) || SENSITIVE_READ.test(deobfuscateLine(text));
-}
-
 /**
- * Splits shell lines into one region per function plus one region for all
- * top-level lines. A one-line function (`name() { …; }`) is its own region.
+ * Checks every word, because `if`, `{`, `timeout 5` or a function header can stand before the tool.
  */
-function shellRegions(lines: ScannableLine[]): ScannableLine[][] {
-  const regions = new Map<number, ScannableLine[]>([[TOP_LEVEL_REGION, []]]);
-  let openFunction: number | null = null;
-  for (const line of lines) {
-    const key = openFunction ?? (FUNCTION_DEFINITION.test(line.text) ? line.line : TOP_LEVEL_REGION);
-    const region = regions.get(key) ?? [];
-    region.push(line);
-    regions.set(key, region);
-    openFunction = nextOpenFunction(line, openFunction, key);
-  }
-
-  return [...regions.values()];
+function runsTool(stage: PipelineStage, tools: ReadonlySet<string>): boolean {
+  return [stage.command, ...stage.args].some((word) => tools.has(posix.basename(word)));
 }
 
-/** The start line of the function that stays open after `line`, or null at top level. */
-function nextOpenFunction(line: ScannableLine, openFunction: number | null, key: number): number | null {
-  if (openFunction !== null) return FUNCTION_BODY_END.test(line.text) ? null : openFunction;
-  if (key !== TOP_LEVEL_REGION && !ONE_LINE_FUNCTION.test(line.text)) return key;
-
-  return null;
+function streamsToNetwork(pipeline: Pipeline, sensitive: boolean): boolean {
+  const sourceIndex = pipeline.findIndex(
+    (stage) => runsTool(stage, ARCHIVE_TOOLS) || (sensitive && runsTool(stage, FILE_TOOLS)),
+  );
+  return sourceIndex !== -1 && pipeline.slice(sourceIndex + 1).some(sendsToNetwork);
 }
 
-function exfiltrationInRegion(region: ScannableLine[]): RuleHit | null {
-  const reads = region.filter((line) => readsSensitive(line.text));
+function sendsData(line: ScannedLine): boolean {
+  return line.matches(NETWORK_API) || line.pipelines.some((pipeline) => pipeline.some(sendsToNetwork));
+}
+
+function readsSensitive(line: ScannedLine): boolean {
+  return line.matches(SENSITIVE_READ);
+}
+
+function exfiltrationInRegion(region: ScannedLine[]): RuleHit | null {
+  const reads = region.filter(readsSensitive);
   if (reads.length === 0) return null;
 
-  const sends = region.filter((line) => sendsData(line.text));
+  const sends = region.filter(sendsData);
   if (sends.length === 0) return null;
   if (![...reads, ...sends].some((line) => line.added)) return null;
 
@@ -153,7 +121,7 @@ function exfiltrationInRegion(region: ScannableLine[]): RuleHit | null {
   };
 }
 
-export const NETWORK_RULES: Rule<unknown>[] = [
+export const NETWORK_RULES: Rule[] = [
   regexRule({
     id: 'URL-001',
     name: 'Raw IP address URL',
@@ -175,7 +143,6 @@ export const NETWORK_RULES: Rule<unknown>[] = [
       cacheKey: 'urlshortener-blocklist',
     },
     informational: true,
-    countsTowardMalwareScan: false,
   }),
   listRule({
     id: 'URL-003',
@@ -189,7 +156,6 @@ export const NETWORK_RULES: Rule<unknown>[] = [
       cacheKey: 'dyndns-blocklist',
     },
     informational: true,
-    countsTowardMalwareScan: false,
   }),
   regexRule({
     id: 'URL-004',
@@ -234,19 +200,14 @@ export const NETWORK_RULES: Rule<unknown>[] = [
     severity: 'critical',
     description:
       'Streams local files or home-directory material into a network tool, e.g. tar czf - ~ | curl --data-binary @-.',
-    check(change) {
-      if (!isInScope(change, ['code'])) return null;
-
-      for (const line of scannableLines(change)) {
-        if (isCommentLine(line.text)) continue;
-
+    check: (file) =>
+      lineHits(file, ['code'], (line) => {
         const sensitive = SENSITIVE_PAYLOAD.test(line.text);
-        const exfil = streamsToNetwork(line.text, sensitive) || (UPLOAD_FLAG.test(line.text) && sensitive);
-        if (exfil) return { line: line.line, match: line.text.trim() };
-      }
-
-      return null;
-    },
+        return (
+          (sensitive && UPLOAD_FLAG.test(line.text)) ||
+          line.pipelines.some((pipeline) => streamsToNetwork(pipeline, sensitive))
+        );
+      }),
   },
   {
     id: 'CAUR-EXFIL-FUNCTION',
@@ -254,16 +215,12 @@ export const NETWORK_RULES: Rule<unknown>[] = [
     severity: 'critical',
     description:
       'Reads SSH keys, cloud credentials, browser data or wallets and sends data over the network inside the same function, also when the two steps are on different lines.',
-    check(change) {
-      if (!isInScope(change, ['code'])) return null;
+    check(file) {
+      if (!file.isInScope(['code'])) return [];
 
-      const lines = maskedVisibleLines(change).filter((line) => !isCommentLine(line.text));
-      for (const region of shellRegions(lines)) {
-        const hit = exfiltrationInRegion(region);
-        if (hit) return hit;
-      }
-
-      return null;
+      return functionRegions(file.maskedLines.filter((line) => !line.isComment))
+        .map(exfiltrationInRegion)
+        .filter((hit) => hit !== null);
     },
   },
   regexRule({
@@ -292,8 +249,10 @@ export const NETWORK_RULES: Rule<unknown>[] = [
     id: 'ENV-001',
     name: 'LD_PRELOAD manipulation',
     severity: 'critical',
+    buildStepSeverity: 'warning',
     description: 'Sets or uses LD_PRELOAD to inject shared objects into other processes.',
-    pattern: /\bLD_PRELOAD\b/,
+    // CAUR-LDSO-PRELOAD reports lines that name /etc/ld.so.preload.
+    pattern: /^(?!.*\/etc\/ld\.so\.preload\b).*\bLD_PRELOAD\b/,
   }),
   regexRule({
     id: 'ENV-002',
@@ -302,7 +261,6 @@ export const NETWORK_RULES: Rule<unknown>[] = [
     description: 'Overwrites PATH, which can shadow system binaries like sudo with malicious copies.',
     pattern: /^\s*(?:export\s+)?PATH=(?!.*\$\{?pkgdir}?)/,
     informational: true,
-    countsTowardMalwareScan: false,
   }),
   regexRule({
     id: 'HIDDEN-002',
@@ -327,14 +285,11 @@ export const NETWORK_RULES: Rule<unknown>[] = [
     severity: 'info',
     description: 'Downloads a package source over plain HTTP. An attacker can change the artifact on the way.',
     informational: true,
-    countsTowardMalwareScan: false,
+
     /**
      * Only the source= entries are judged; a plain-http url= homepage says
      * nothing about how the build artifacts are fetched.
      */
-    check(change) {
-      const entry = parsePkgbuild(change)?.entries.find((candidate) => candidate.url.startsWith('http://'));
-      return entry ? { line: entry.line, match: entry.raw } : null;
-    },
+    check: (file) => entryHits(file, (entry) => entry.url.startsWith('http://')),
   },
 ];

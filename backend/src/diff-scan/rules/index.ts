@@ -5,11 +5,11 @@ import { DESTRUCTIVE_RULES } from './destructive.rules';
 import { DOWNLOAD_EXECUTE_RULES } from './download-execute.rules';
 import { NETWORK_RULES } from './network.rules';
 import { OBFUSCATION_RULES } from './obfuscation.rules';
-import { PERSISTENCE_RULES } from './persistence.rules';
+import { PERSISTENCE_GROUP_RULES, PERSISTENCE_RULES } from './persistence.rules';
 import { PRIVILEGE_RULES } from './privilege.rules';
 import { PROVENANCE_RULES } from './provenance.rules';
 import { REVERSE_SHELL_RULES } from './reverse-shell.rules';
-import { type Rule } from './rule';
+import { type GroupRule, type Rule } from './rule';
 import { SRCINFO_CONSISTENCY_RULES } from './srcinfo-consistency.rules';
 
 /**
@@ -23,7 +23,7 @@ import { SRCINFO_CONSISTENCY_RULES } from './srcinfo-consistency.rules';
  * - CAUR-* rules are our own additions, motivated by the June 2026 AUR
  *   supply-chain campaign IOCs: https://github.com/lenucksi/aur-malware-check.
  */
-export const RULES: Rule<unknown>[] = [
+export const RULES: Rule[] = [
   ...CAMPAIGN_RULES,
   ...CONTAINER_CLOUD_RULES,
   ...CREDENTIAL_RULES,
@@ -35,5 +35,6 @@ export const RULES: Rule<unknown>[] = [
   ...PRIVILEGE_RULES,
   ...PROVENANCE_RULES,
   ...REVERSE_SHELL_RULES,
-  ...SRCINFO_CONSISTENCY_RULES,
 ];
+
+export const GROUP_RULES: GroupRule[] = [...PERSISTENCE_GROUP_RULES, ...SRCINFO_CONSISTENCY_RULES];

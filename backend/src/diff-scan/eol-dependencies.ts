@@ -1,5 +1,5 @@
 import { extractArray } from '../repo-manager/pkgbuild-classifier';
-import { remoteDataLoader, type RuleLoadResult } from './rules/rule';
+import { remoteDataLoader, type RuleLoadResult } from './rules/remote-data';
 import { type DiffScanFinding } from '@chaotic-next/shared-lib';
 
 export const EOL_RULE_ID = 'CAUR-EOL-DEP';
@@ -54,6 +54,7 @@ export function parseDependencyConstraint(dep: string): DependencyConstraint {
   if (match?.[1] === undefined || match?.[2] === undefined || match?.[3] === undefined) {
     return { clean, name: clean, op: null, version: null };
   }
+
   return { clean, name: match[1], op: match[2], version: match[3].trim() };
 }
 
@@ -72,6 +73,7 @@ function nameEncodedVersion(name: string): { product: string; version: string } 
     const match = name.match(pattern);
     if (match) return { product, version: buildVersion(match) };
   }
+
   return null;
 }
 
@@ -93,11 +95,13 @@ export function matchesCycle(version: string, cycle: string): boolean {
 function findMatchingCycle(version: string, cycles: Cycle[]): Cycle | null {
   const matches = cycles.filter((cycle) => matchesCycle(version, cycle.cycle));
   matches.sort((a, b) => b.cycle.split('.').length - a.cycle.split('.').length);
+
   return matches[0] ?? null;
 }
 
 function isEndOfLife(eol: Cycle['eol']): eol is string {
   if (typeof eol !== 'string') return false;
+
   const date = new Date(eol).getTime();
   return !Number.isNaN(date) && date < Date.now();
 }
@@ -114,14 +118,17 @@ function productLoader(product: string): () => Promise<RuleLoadResult<Cycle[]>> 
   if (loader === undefined) {
     loader = remoteDataLoader<Cycle[]>({
       url: `${EOL_API_BASE}/${encodeURIComponent(product)}`,
+      cacheKey: `endoflife-${product}`,
       transform: (raw) => {
         const data: unknown = JSON.parse(raw);
         const releases = (data as { result?: { releases?: unknown } }).result?.releases;
         if (!Array.isArray(releases)) return [];
+
         return releases
           .map((release) => {
             const record = release as { name?: unknown; isEol?: unknown; eolFrom?: unknown };
             if (typeof record.name !== 'string') return null;
+
             const eol = record.isEol === true ? (typeof record.eolFrom === 'string' ? record.eolFrom : true) : false;
             return { cycle: record.name, eol } satisfies Cycle;
           })
@@ -130,6 +137,7 @@ function productLoader(product: string): () => Promise<RuleLoadResult<Cycle[]>> 
     });
     productLoaders.set(product, loader);
   }
+
   return loader;
 }
 
@@ -154,6 +162,7 @@ export async function checkEolDependencies(pkgbuildText: string): Promise<DiffSc
   const findings: DiffScanFinding[] = [];
   for (const dependency of dependencies) {
     if (dependency.includes('$')) continue;
+
     const constraint = parseDependencyConstraint(dependency);
     /**
      * A name-encoded major (`electron39`) pins the product version whatever
@@ -170,11 +179,14 @@ export async function checkEolDependencies(pkgbuildText: string): Promise<DiffSc
       version = constraint.version;
     }
     if (version === null) continue;
+
     const product = productForDependency(name);
     if (product === null) continue;
+
     const cycles = await fetchProductCycles(product);
     const cycle = findMatchingCycle(version, cycles);
     if (cycle === null || !isEndOfLife(cycle.eol)) continue;
+
     findings.push({
       ruleId: EOL_RULE_ID,
       ruleName: EOL_RULE_NAME,
@@ -183,8 +195,8 @@ export async function checkEolDependencies(pkgbuildText: string): Promise<DiffSc
       file: 'PKGBUILD',
       match: constraint.clean,
       informational: true,
-      countsTowardMalwareScan: false,
     });
   }
+
   return findings;
 }

@@ -27,9 +27,8 @@ import { AurScanMetric, type AurScanSource } from './aur-scan-metric.entity';
 import { AurResponseCache } from './aur-response-cache';
 import { DiffScanService } from './diff-scan.service';
 import { extractIndicators, type ScanIndicator } from './indicators';
-import { parsePkgbuild } from './pkgbuild';
 import { capScanPaths, type RepoFiles, splitTextFiles, toRepoFile } from './repo-files';
-import { maskEchoHeredocs } from './rules/diff-utils';
+import { ScannedFile } from './rules/scanned-file';
 import { readTarGz, type TarEntry } from './tar-archive';
 import { VirustotalService } from './virustotal.service';
 
@@ -194,10 +193,8 @@ export class AurScanService {
       scan.maintainerChange = status.change ?? undefined;
 
       const changes = [fullFileDiff('PKGBUILD', packageFiles.pkgbuild)];
-      const parsed = parsePkgbuild(changes[0]);
-
-      // parsePkgbuild already resolves PKGBUILD variables, so sources are actual URLs.
-      scan.sources = parsed?.entries.map((entry) => entry.raw) ?? [];
+      // Entries have their PKGBUILD variables resolved, so sources are actual URLs.
+      scan.sources = new ScannedFile(changes[0]).pkgbuild?.entries.map((entry) => entry.raw) ?? [];
 
       // The PKGBUILD is part of the tree; ship exactly one copy (first) and scan it exactly once.
       const otherFiles = packageFiles.files.filter((file) => file.name !== 'PKGBUILD');
@@ -209,21 +206,23 @@ export class AurScanService {
       const withLlm = options?.withLlm ?? options?.withVirusTotal ?? true;
       scan.findings = this.dedupeFindings(
         await timed(phaseMs, 'rules', () =>
-          this.diffScanService.scanDiffs(changes, undefined, 'full-file', this.packageDependencies.bind(this), withLlm),
+          this.diffScanService.scanDiffs(changes, {
+            surface: 'full-file',
+            fetchAurDependencies: this.packageDependencies.bind(this),
+            withLlm,
+          }),
         ),
       );
 
       if (isBeforeCutoff(scan.packageMeta.firstSubmitted)) {
-        scan.findings = scan.findings.filter((finding) => !isPromptingFinding(finding));
+        scan.findings = scan.findings.filter((finding) => !finding.informational);
       }
 
       scan.pkgTypes = classifyPkgbuild(packageFiles.pkgbuild);
 
       this.appendCommentThreat(scan, commentPage);
 
-      const indicators = extractIndicators(
-        changes.map((change) => ({ ...change, diff: maskEchoHeredocs(change.diff) })),
-      );
+      const indicators = extractIndicators(changes);
       scan.vtPending = indicators.length;
       const withVirusTotal = options?.withVirusTotal ?? true;
       if (withVirusTotal && this.virustotalService.enabled && indicators.length > 0) {
@@ -618,13 +617,6 @@ function isBeforeCutoff(firstSubmitted: string | undefined): boolean {
   if (Number.isNaN(ts) || ts === 0) return false;
 
   return ts < CUTOFF_MS;
-}
-
-function isPromptingFinding(finding: DiffScanFinding): boolean {
-  return (
-    (finding as { informational?: boolean }).informational === true ||
-    (finding as { countsTowardMalwareScan?: boolean }).countsTowardMalwareScan === false
-  );
 }
 
 /** The whole file framed as an all-added diff so the rule catalog can scan it. */

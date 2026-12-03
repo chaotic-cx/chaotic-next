@@ -14,10 +14,6 @@ export const diffScanFindingSchema = z.object({
     .boolean()
     .optional()
     .describe('When true the finding is informational and does not count toward the malware score'),
-  countsTowardMalwareScan: z
-    .boolean()
-    .optional()
-    .describe('When false the finding does not count toward the malware/malicious verdict'),
 });
 export type DiffScanFinding = z.infer<typeof diffScanFindingSchema>;
 

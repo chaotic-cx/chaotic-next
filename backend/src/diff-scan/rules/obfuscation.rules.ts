@@ -1,5 +1,4 @@
-import { isInScope, scannableLines } from './diff-utils';
-import { regexRule, type Rule } from './rule';
+import { lineHit, regexRule, type Rule } from './rule';
 
 /** Length at which a base64-looking run of characters is considered a payload blob. */
 const BASE64_BLOB_LENGTH = 120;
@@ -26,7 +25,6 @@ export const OBFUSCATION_RULES: Rule[] = [
      */
     pattern: /(?<![-\w])eval\b(?!\s*"?\s*(?:make|check|opt)?depends\+?=)(?!\s*"?\s*cat\s+<<)(?!\s*"?\s*package_)/,
     informational: true,
-    countsTowardMalwareScan: false,
   }),
   regexRule({
     id: 'OBF-003',
@@ -76,15 +74,15 @@ export const OBFUSCATION_RULES: Rule[] = [
     name: 'Embedded base64 blob',
     severity: 'critical',
     description: `Contains an inline base64 blob of at least ${BASE64_BLOB_LENGTH} characters, typically an embedded binary payload.`,
-    check(change) {
-      if (!isInScope(change, ['code'])) return null;
-
-      const hit = scannableLines(change).find((line) => {
-        const blob = line.text.match(BASE64_BLOB);
-        return blob !== null && !HEX_ONLY.test(blob[0]);
-      });
-      return hit ? { line: hit.line, match: hit.text.trim() } : null;
-    },
+    check: (file) =>
+      file.isInScope(['code'])
+        ? file.scannableLines
+            .filter((line) => {
+              const blob = line.text.match(BASE64_BLOB);
+              return blob !== null && !HEX_ONLY.test(blob[0]);
+            })
+            .map(lineHit)
+        : [],
   },
   regexRule({
     id: 'UNI-001',

@@ -1,17 +1,8 @@
-import {
-  DEFAULT_VALUE_ASSIGNMENT,
-  FUNCTION_BODY_END,
-  FUNCTION_DEFINITION,
-  SHELL_BLOCK_END,
-  SHELL_BLOCK_START,
-  stripInlineComment,
-  substituteVars,
-  unquote,
-} from '../pkgbuild';
-import { addedLines } from './diff-utils';
-import { type GroupRuleHit, type Rule } from './rule';
-import { type MergeRequestDiffSchema } from '@gitbeaker/core';
-import { posix } from 'node:path';
+import { DEFAULT_VALUE_ASSIGNMENT, SHELL_BLOCK_END, SHELL_BLOCK_START, substituteVars, unquote } from '../pkgbuild';
+import { type GroupRule, type GroupRuleHit } from './rule';
+import { type ScannedFile } from './scanned-file';
+import { type ScannedLine } from './scanned-line';
+import { functionRegions, stripInlineComment } from './shell-text';
 import { expandBraceAlternation } from '../../repo-manager/pkgbuild-classifier';
 
 const PKGBUILD_FILE = 'PKGBUILD';
@@ -59,7 +50,7 @@ interface SrcinfoEntry {
  * pkgbase section is compared; per-package sections may legitimately override
  * inherited variables in split packages.
  */
-export const SRCINFO_CONSISTENCY_RULES: Rule[] = [
+export const SRCINFO_CONSISTENCY_RULES: GroupRule[] = [
   {
     id: 'CAUR-SRCINFO-MISMATCH',
     name: '.SRCINFO does not match the PKGBUILD',
@@ -67,70 +58,42 @@ export const SRCINFO_CONSISTENCY_RULES: Rule[] = [
     description:
       'The committed .SRCINFO disagrees with the PKGBUILD it is generated from, so the metadata pacman and the AUR display is wrong. Regenerate it with makepkg --printsrcinfo > .SRCINFO.',
     informational: true,
-    countsTowardMalwareScan: false,
+
     runsOn: ['full-file'],
-    check: () => null,
     checkGroup: srcinfoConsistencyHits,
   },
 ];
 
-export function srcinfoConsistencyHits(changes: MergeRequestDiffSchema[]): GroupRuleHit[] {
-  const live = changes.filter((change) => !change.deleted_file);
-  const directories = new Set(live.map((change) => posix.dirname(change.new_path)));
-  const hits: GroupRuleHit[] = [];
+export function srcinfoConsistencyHits(files: readonly ScannedFile[]): GroupRuleHit[] {
+  return files
+    .filter((file) => file.name === PKGBUILD_FILE)
+    .flatMap((pkgbuild) => {
+      const srcinfo = files.find((file) => file.name === SRCINFO_FILE && file.directory === pkgbuild.directory);
+      if (!srcinfo) return [];
 
-  for (const directory of directories) {
-    const pkgChange = changeNamed(live, directory, PKGBUILD_FILE);
-    const srcChange = changeNamed(live, directory, SRCINFO_FILE);
-    if (!pkgChange || !srcChange) continue;
-
-    const content = parsePkgbuildContent(fileLines(pkgChange));
-    const srcinfoBase = parseSrcinfoBaseSection(fileLines(srcChange));
-    hits.push(...compareWithSrcinfo(srcChange.new_path, content, srcinfoBase));
-  }
-  return hits;
+      return compareWithSrcinfo(
+        srcinfo.path,
+        parsePkgbuildContent(pkgbuild.addedLines),
+        parseSrcinfoBaseSection(srcinfo.addedLines),
+      );
+    });
 }
 
-function fileLines(change: MergeRequestDiffSchema): string[] {
-  return addedLines(change).map((line) => line.text);
-}
-
-function changeNamed(
-  changes: MergeRequestDiffSchema[],
-  directory: string,
-  fileName: string,
-): MergeRequestDiffSchema | undefined {
-  return changes.find(
-    (change) => posix.dirname(change.new_path) === directory && posix.basename(change.new_path) === fileName,
-  );
-}
-
-function parsePkgbuildContent(lines: string[]): PkgbuildContent {
+function parsePkgbuildContent(lines: readonly ScannedLine[]): PkgbuildContent {
   const scalars = new Map<string, string>();
   const lists = new Map<string, string[]>();
   const conditionalNames = new Set<string>();
   let openArray: { name: string; appended: boolean } | null = null;
   let buffer: string[] = [];
   let blockDepth = 0;
-  let insideFunction = false;
 
-  for (const rawLine of lines) {
-    if (insideFunction) {
-      if (FUNCTION_BODY_END.test(rawLine)) {
-        insideFunction = false;
-      }
-      continue;
-    }
-    const text = stripInlineComment(rawLine);
-
-    if (FUNCTION_DEFINITION.test(text)) {
-      insideFunction = true;
-      continue;
-    }
-
+  const [topLevel] = functionRegions(lines);
+  for (const line of topLevel) {
+    const text = stripInlineComment(line.text);
     if (openArray !== null) {
       buffer.push(...splitArrayValues(text));
       if (!text.includes(')')) continue;
+
       assignList(lists, openArray.name, buffer, openArray.appended);
       markConditional(conditionalNames, blockDepth > 0, openArray.name);
       openArray = null;
@@ -155,9 +118,9 @@ function parsePkgbuildContent(lines: string[]): PkgbuildContent {
 
     const assignment = text.match(TOP_LEVEL_ASSIGNMENT);
     if (!assignment) continue;
+
     const [, name, append, rawValue] = assignment;
     const value = rawValue.trim();
-
     if (value.startsWith('(')) {
       const inside = value.slice(value.indexOf('(') + 1);
       const closing = inside.lastIndexOf(')');
@@ -173,6 +136,7 @@ function parsePkgbuildContent(lines: string[]): PkgbuildContent {
       markConditional(conditionalNames, blockDepth > 0, name);
     }
   }
+
   return { scalars, lists, conditionalNames };
 }
 
@@ -196,19 +160,21 @@ function splitArrayValues(text: string): string[] {
     .map(unquote);
 }
 
-function parseSrcinfoBaseSection(lines: string[]): Map<string, SrcinfoEntry> {
+function parseSrcinfoBaseSection(lines: readonly ScannedLine[]): Map<string, SrcinfoEntry> {
   const base = new Map<string, SrcinfoEntry>();
-  for (let index = 0; index < lines.length; index++) {
-    const match = lines[index]?.match(SRCINFO_KEY_VALUE);
+  for (const { line, text } of lines) {
+    const match = text.match(SRCINFO_KEY_VALUE);
     if (!match) continue;
+
     const [, key, rawValue] = match;
     if (key === 'pkgname') break;
 
     const value = rawValue.trim();
     const entry = base.get(key);
     if (entry) entry.values.push(value);
-    else base.set(key, { values: [value], line: index + 1, text: lines[index] ?? '' });
+    else base.set(key, { values: [value], line, text });
   }
+
   return base;
 }
 
@@ -218,39 +184,48 @@ function compareWithSrcinfo(
   srcinfo: Map<string, SrcinfoEntry>,
 ): GroupRuleHit[] {
   const hits: GroupRuleHit[] = [];
-
   for (const name of SCALAR_VARS) {
     if (content.conditionalNames.has(name)) continue;
+
     const declaredRaw = content.scalars.get(name);
     const generated = srcinfo.get(name)?.values[0];
     if (declaredRaw === undefined) {
       if (generated === undefined) continue;
+
       hits.push(mismatchHit(srcPath, srcinfo.get(name), name, undefined, generated));
       continue;
     }
+
     const declared = substituteVars(declaredRaw, content.scalars);
     // Unresolvable references cannot be judged statically; stay silent.
     if (declared === null) continue;
     if (declared === (generated ?? '')) continue;
+
     hits.push(mismatchHit(srcPath, srcinfo.get(name), name, declared, generated));
   }
 
   for (const name of LIST_VARS) {
     if (content.conditionalNames.has(name)) continue;
+
     const rawList = content.lists.get(name);
     if (rawList === undefined) continue;
+
     const declared = resolveList(rawList, content.scalars);
     // Unresolvable references cannot be judged statically; stay silent.
     if (declared === null) continue;
+
     const generated = srcinfo.get(name)?.values ?? [];
     if (sameSet(declared, generated)) continue;
+
     hits.push(mismatchHit(srcPath, srcinfo.get(name), name, declared, generated));
   }
 
   for (const name of SEQUENCE_VARS) {
     if (content.conditionalNames.has(name)) continue;
+
     const rawList = content.lists.get(name);
     if (rawList === undefined) continue;
+
     const resolved = resolveList(rawList, content.scalars);
 
     // Unresolvable references cannot be judged statically; stay silent.
@@ -259,8 +234,10 @@ function compareWithSrcinfo(
     const declared = resolved.flatMap(expandBraces).map(normalizeSourceValue);
     const generated = (srcinfo.get(name)?.values ?? []).map(normalizeSourceValue);
     if (sameSequence(declared, generated)) continue;
+
     hits.push(mismatchHit(srcPath, srcinfo.get(name), name, declared, generated));
   }
+
   return hits;
 }
 
@@ -271,8 +248,10 @@ function compareWithSrcinfo(
 function expandBraces(value: string): string[] {
   const open = value.indexOf('{');
   if (open === -1) return [value];
+
   const close = value.indexOf('}', open);
   if (close === -1) return [value];
+
   const prefix = value.slice(0, open);
   const suffix = value.slice(close + 1);
   return value
@@ -299,6 +278,7 @@ function resolveList(values: string[], scalars: ReadonlyMap<string, string>): st
       resolved.push(expanded);
     }
   }
+
   return resolved;
 }
 
@@ -332,6 +312,7 @@ function renderOne(value: string): string {
 function render(value: string | string[] | undefined): string {
   if (value === undefined) return '(nothing)';
   if (typeof value === 'string') return renderOne(value);
+
   const shown = value.slice(0, RENDER_ARRAY_ITEM_LIMIT).map(renderOne);
   const rest = value.length - shown.length;
   return `[${shown.join(', ')}${rest > 0 ? `, …+${rest} more` : ''}]`;

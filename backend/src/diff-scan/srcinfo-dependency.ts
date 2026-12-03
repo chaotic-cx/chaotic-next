@@ -1,9 +1,9 @@
 import { type DiffScanFinding } from '@chaotic-next/shared-lib';
-import { type MergeRequestDiffSchema } from '@gitbeaker/core';
 import { type Repository } from 'typeorm';
 import { type Package } from '../builder/builder.entity';
 import { type ArchlinuxPackage } from '../repo-manager/repo-manager.entity';
-import { addedLines, isCommentLine, visibleFileLines } from './rules/diff-utils';
+import { isCommentLine } from './rules/diff-utils';
+import { type ScannedFile } from './rules/scanned-file';
 
 const SRCINFO_DEP_PATTERN = /^\s*(depends|makedepends|checkdepends)\s*=\s*(.+)$/i;
 const SRCINFO_PACKAGE_DECLARATION_PATTERN = /^\s*(?:pkgname|provides)\s*=\s*(.+)$/i;
@@ -121,10 +121,10 @@ export async function isDependencyPresent(
  * lookups cannot resolve before the build lands. Names must match exactly — a
  * "-git" sibling does not satisfy an unsuffixed dependency unless it declares it.
  */
-export function selfProvidedDepNames(change: Pick<MergeRequestDiffSchema, 'diff'>): Set<string> {
+export function selfProvidedDepNames(file: ScannedFile): Set<string> {
   const names = new Set<string>();
-  for (const text of visibleFileLines(change).values()) {
-    if (isCommentLine(text)) continue;
+  for (const { text, isComment } of file.visibleLines) {
+    if (isComment) continue;
 
     const match = text.match(SRCINFO_PACKAGE_DECLARATION_PATTERN);
     if (!match) continue;
@@ -139,17 +139,17 @@ export function selfProvidedDepNames(change: Pick<MergeRequestDiffSchema, 'diff'
 }
 
 export async function scanSrcinfoDependencies(
-  change: MergeRequestDiffSchema,
+  file: ScannedFile,
   isDepPresent: (depName: string) => Promise<boolean>,
   fetchAurDependencies?: AurDependencyFetcher,
 ): Promise<DiffScanFinding[]> {
-  if (!isSrcinfoFile(change.new_path) || change.deleted_file) return [];
+  if (!isSrcinfoFile(file.path) || file.isDeleted) return [];
 
   const findings: DiffScanFinding[] = [];
   const checkedDeps = new Set<string>();
-  const selfProvided = selfProvidedDepNames(change);
+  const selfProvided = selfProvidedDepNames(file);
 
-  const depLines = addedLines(change).flatMap((line) => {
+  const depLines = file.addedLines.flatMap((line) => {
     const parsed = parseSrcinfoDepLine(line.text);
     return parsed ? [{ line, depName: parsed.depName }] : [];
   });
@@ -170,11 +170,10 @@ export async function scanSrcinfoDependencies(
         ruleName: 'Unresolved AUR dependency in .SRCINFO',
         severity: 'warning',
         description: `${depName} is a missing dependency from .SRCINFO.`,
-        file: change.new_path,
+        file: file.path,
         line: line.line,
         match: line.text.trim(),
         informational: true,
-        countsTowardMalwareScan: false,
       });
 
       if (fetchAurDependencies) {
@@ -185,11 +184,10 @@ export async function scanSrcinfoDependencies(
             ruleName: 'Transitive AUR dependency in .SRCINFO',
             severity: 'warning',
             description: `${missing.dep} is a missing transitive dependency from ${missing.chain.join(' -> ')}.`,
-            file: change.new_path,
+            file: file.path,
             line: line.line,
             match: missing.dep,
             informational: true,
-            countsTowardMalwareScan: false,
           });
         }
       }

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ScannedFile } from './rules/scanned-file';
 import { makeChange } from './rules/test-support';
 import {
   cleanDepName,
@@ -26,6 +27,7 @@ function fakeRepo(options: { foundRow?: { id: number }; providesHit?: boolean } 
     select: () => builder,
     getOne: async () => (options.providesHit ? { id: 1 } : null),
   };
+
   return {
     queryState,
     findOne: vi.fn(async () => options.foundRow ?? null),
@@ -113,7 +115,7 @@ describe('srcinfo-dependency scanner', () => {
     it('ignores non-.SRCINFO files', async () => {
       const change = makeChange('@@ -0,0 +1,2 @@\n+depends = missing-pkg\n', { new_path: 'foo/PKGBUILD' });
       const isDepPresent = async () => false;
-      const findings = await scanSrcinfoDependencies(change, isDepPresent);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent);
       expect(findings).toHaveLength(0);
     });
 
@@ -131,7 +133,7 @@ describe('srcinfo-dependency scanner', () => {
       const known = new Set(['arch-core-pkg', 'known-chaotic-pkg']);
       const isDepPresent = async (dep: string) => known.has(dep);
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent);
       expect(findings).toHaveLength(2);
 
       const [first, second] = findings;
@@ -151,7 +153,7 @@ describe('srcinfo-dependency scanner', () => {
       const change = makeChange(diff, { new_path: '.SRCINFO' });
       const isDepPresent = async () => true;
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent);
       expect(findings).toHaveLength(0);
     });
 
@@ -170,7 +172,7 @@ describe('srcinfo-dependency scanner', () => {
       const change = makeChange(diff, { new_path: 'kernel-modules-hook-git/.SRCINFO' });
       const isDepPresent = async (dep: string) => dep === 'systemd';
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent);
       expect(findings).toHaveLength(0);
     });
 
@@ -188,7 +190,7 @@ describe('srcinfo-dependency scanner', () => {
       const change = makeChange(diff, { new_path: 'apparmor.d-git/.SRCINFO' });
       const isDepPresent = async (dep: string) => dep === 'apparmor';
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent);
       expect(findings).toHaveLength(1);
       expect(findings[0]?.description).toContain('apparmor.d-base');
     });
@@ -205,7 +207,7 @@ describe('srcinfo-dependency scanner', () => {
       const change = makeChange(diff, { new_path: 'mytool/.SRCINFO' });
       const isDepPresent = async () => false;
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent);
       expect(findings).toHaveLength(1);
       expect(findings[0]?.description).toContain('truly-missing-dep');
     });
@@ -216,7 +218,7 @@ describe('srcinfo-dependency scanner', () => {
       const change = makeChange(diff, { new_path: 'myfs-git/.SRCINFO' });
       const isDepPresent = async () => false;
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent);
       expect(findings).toHaveLength(0);
     });
 
@@ -226,7 +228,7 @@ describe('srcinfo-dependency scanner', () => {
       const change = makeChange(diff, { new_path: 'libfoo-git/.SRCINFO' });
       const isDepPresent = async () => false;
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent);
       expect(findings).toHaveLength(0);
     });
 
@@ -244,7 +246,7 @@ describe('srcinfo-dependency scanner', () => {
       };
       const fetchAurDependencies = async (name: string): Promise<string[] | null> => aurDeps[name] ?? null;
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent, fetchAurDependencies);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent, fetchAurDependencies);
 
       expect(findings).toHaveLength(4);
       expect(findings[0]?.match).toBe('depends = python-datastar-py');
@@ -267,7 +269,7 @@ describe('srcinfo-dependency scanner', () => {
       };
       const fetchAurDependencies = async (name: string): Promise<string[] | null> => aurDeps[name] ?? null;
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent, fetchAurDependencies);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent, fetchAurDependencies);
 
       const matches = findings.map((finding) => finding.match);
       expect(matches).toEqual(
@@ -297,7 +299,7 @@ describe('srcinfo-dependency scanner', () => {
       };
       const fetchAurDependencies = async (name: string): Promise<string[] | null> => aurDeps[name] ?? null;
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent, fetchAurDependencies);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent, fetchAurDependencies);
 
       const matches = findings.map((finding) => finding.match);
       expect(matches).toEqual(expect.arrayContaining(['python-spotipyfree', 'python-readerwriterlock']));
@@ -316,7 +318,7 @@ describe('srcinfo-dependency scanner', () => {
       };
       const fetchAurDependencies = async (name: string): Promise<string[] | null> => aurDeps[name] ?? null;
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent, fetchAurDependencies);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent, fetchAurDependencies);
 
       const matches = findings.map((finding) => finding.match);
       expect(matches).toEqual(expect.arrayContaining(['python-spotapi']));
@@ -329,7 +331,7 @@ describe('srcinfo-dependency scanner', () => {
       const isDepPresent = async () => false;
       const fetchAurDependencies = async (): Promise<string[] | null> => null;
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent, fetchAurDependencies);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent, fetchAurDependencies);
 
       expect(findings).toHaveLength(1);
       expect(findings[0]?.match).toBe('depends = missing-aur-dep');
@@ -353,7 +355,7 @@ describe('srcinfo-dependency scanner', () => {
       };
       const fetchAurDependencies = async (name: string): Promise<string[] | null> => aurDeps[name] ?? null;
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent, fetchAurDependencies);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent, fetchAurDependencies);
 
       const matches = findings.map((finding) => finding.match);
       expect(matches).toEqual(expect.arrayContaining(['python-shared', 'python-leaf']));
@@ -385,7 +387,7 @@ describe('srcinfo-dependency scanner', () => {
       };
       const fetchAurDependencies = async (name: string): Promise<string[] | null> => aurDeps[name] ?? null;
 
-      const findings = await scanSrcinfoDependencies(change, isDepPresent, fetchAurDependencies);
+      const findings = await scanSrcinfoDependencies(new ScannedFile(change), isDepPresent, fetchAurDependencies);
 
       const matches = findings.map((finding) => finding.match);
       expect(matches).toEqual(expect.arrayContaining(['python-spotapi', 'python-tls-client', 'lib-tls-client']));

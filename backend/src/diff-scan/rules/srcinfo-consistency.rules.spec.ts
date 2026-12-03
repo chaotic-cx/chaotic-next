@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ScannedFile } from './scanned-file';
 import { addedOnlyDiff, makeChange, ruleById } from './test-support';
 import { SRCINFO_CONSISTENCY_RULES, srcinfoConsistencyHits } from './srcinfo-consistency.rules';
 
@@ -35,17 +36,24 @@ const SRCINFO_LINES = [
 function scan(pkgLines: string[], srcinfoLines: string[]) {
   const pkgChange = makeChange(addedOnlyDiff(pkgLines), { new_path: 'testpkg/PKGBUILD', new_file: true });
   const srcChange = makeChange(addedOnlyDiff(srcinfoLines), { new_path: 'testpkg/.SRCINFO', new_file: true });
-  return srcinfoConsistencyHits([pkgChange, srcChange]);
+
+  return srcinfoConsistencyHits(ScannedFile.fromChanges([pkgChange, srcChange]));
 }
 
 describe('srcinfo-consistency rules', () => {
   it('is registered as a full-file rule', () => {
     expect(RULE().runsOn).toEqual(['full-file']);
-    expect(srcinfoConsistencyHits([makeChange('@@ -0,0 +1 @@\n+anything')])).toHaveLength(0);
+    expect(srcinfoConsistencyHits(ScannedFile.fromChanges([makeChange('@@ -0,0 +1 @@\n+anything')]))).toHaveLength(0);
   });
 
   it('reports nothing when .SRCINFO is generated from the PKGBUILD', () => {
     expect(scan(PKGBUILD_LINES, SRCINFO_LINES)).toHaveLength(0);
+  });
+
+  it('reports a mismatch that follows a one-line function', () => {
+    const stale = SRCINFO_LINES.map((line) => (line === 'pkgver = 1.2.3' ? 'pkgver = 1.2.2' : line));
+
+    expect(scan(['_noop() { :; }', ...PKGBUILD_LINES], stale)).toHaveLength(1);
   });
 
   it('reports a stale pkgver at its .SRCINFO line', () => {
@@ -232,7 +240,7 @@ describe('srcinfo-consistency rules', () => {
   it('needs both files in the same directory', () => {
     const lonelyPkg = makeChange(addedOnlyDiff(PKGBUILD_LINES), { new_path: 'other/PKGBUILD', new_file: true });
     const lonelySrc = makeChange(addedOnlyDiff(['pkgver = 9.9.9']), { new_path: 'elsewhere/.SRCINFO', new_file: true });
-    expect(srcinfoConsistencyHits([lonelyPkg, lonelySrc])).toHaveLength(0);
+    expect(srcinfoConsistencyHits(ScannedFile.fromChanges([lonelyPkg, lonelySrc]))).toHaveLength(0);
   });
 
   describe('real-world split package (apparmor.d-git)', () => {

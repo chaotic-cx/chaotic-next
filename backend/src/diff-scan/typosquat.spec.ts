@@ -1,6 +1,7 @@
 import type { Repository } from 'typeorm';
 import { describe, expect, it } from 'vitest';
 import type { ArchlinuxPackage } from '../repo-manager/repo-manager.entity';
+import { ScannedFile } from './rules/scanned-file';
 import { addedOnlyDiff, makeChange } from './rules/test-support';
 import { closestKnownName, findTyposquatFinding, normalizePackageName } from './typosquat';
 
@@ -41,26 +42,27 @@ describe('closestKnownName', () => {
 describe('findTyposquatFinding', () => {
   it('reports an impersonating pkgname against known Arch packages', async () => {
     const finding = await findTyposquatFinding(
-      pkgbuildChange('goggle-chrome'),
+      new ScannedFile(pkgbuildChange('goggle-chrome')),
       stubRepo([{ pkgname: 'google-chrome' }]),
     );
     expect(finding?.ruleId).toBe('CAUR-TYPOSQUAT-NAME');
     expect(finding?.severity).toBe('warning');
+    expect(finding?.informational).toBe(true);
     expect(finding?.description).toContain('google-chrome');
   });
 
   it('passes legitimate packages through', async () => {
     const repo = stubRepo([{ pkgname: 'google-chrome' }, { pkgname: 'firefox' }]);
-    await findTyposquatFinding(pkgbuildChange('goggle-chrome'), repo);
-    expect(await findTyposquatFinding(pkgbuildChange('totally-unrelated'), repo)).toBeNull();
+    await findTyposquatFinding(new ScannedFile(pkgbuildChange('goggle-chrome')), repo);
+    expect(await findTyposquatFinding(new ScannedFile(pkgbuildChange('totally-unrelated')), repo)).toBeNull();
   });
 
   it('skips scans without a package repository', async () => {
-    expect(await findTyposquatFinding(pkgbuildChange('goggle-chrome'))).toBeNull();
+    expect(await findTyposquatFinding(new ScannedFile(pkgbuildChange('goggle-chrome')))).toBeNull();
   });
 
   it('skips changes without a readable pkgname', async () => {
     const change = makeChange(addedOnlyDiff(['echo hello']));
-    expect(await findTyposquatFinding(change, stubRepo([{ pkgname: 'firefox' }]))).toBeNull();
+    expect(await findTyposquatFinding(new ScannedFile(change), stubRepo([{ pkgname: 'firefox' }]))).toBeNull();
   });
 });

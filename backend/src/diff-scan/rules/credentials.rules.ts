@@ -1,12 +1,18 @@
 import { regexRule, type Rule } from './rule';
 
+export const SSH_KEY_PATH = /\.ssh\b|\bid_(?:rsa|ed25519|ecdsa)\b|authorized_keys/;
+export const GPG_KEY_PATH = /(?:^|[\s"'/~])\.gnupg\b|private-keys-v1\.d|secring\.gpg/;
+// The path separator guard keeps hostnames like archive.mozilla.org out.
+export const BROWSER_PROFILE_PATH =
+  /[/~]\.mozilla\b|\.config\/(?:google-chrome|chromium|BraveSoftware)|[/~]\.librewolf\b/;
+
 export const CREDENTIAL_RULES: Rule[] = [
   regexRule({
     id: 'CRED-001',
     name: 'SSH key access',
     severity: 'critical',
     description: 'Touches SSH key material.',
-    pattern: /\.ssh\b|\bid_(?:rsa|ed25519|ecdsa)\b|authorized_keys/,
+    pattern: SSH_KEY_PATH,
     scopes: ['code'],
   }),
   regexRule({
@@ -14,7 +20,7 @@ export const CREDENTIAL_RULES: Rule[] = [
     name: 'GPG key access',
     severity: 'critical',
     description: 'Touches GnuPG private key storage.',
-    pattern: /(?:^|[\s"'/~])\.gnupg\b|private-keys-v1\.d|secring\.gpg/,
+    pattern: GPG_KEY_PATH,
     scopes: ['code'],
   }),
   regexRule({
@@ -30,8 +36,7 @@ export const CREDENTIAL_RULES: Rule[] = [
     name: 'Browser profile access',
     severity: 'critical',
     description: 'Touches browser profile directories with saved logins and cookies.',
-    // The path separator guard keeps hostnames like archive.mozilla.org out.
-    pattern: /[/~]\.mozilla\b|\.config\/(?:google-chrome|chromium|BraveSoftware)|[/~]\.librewolf\b/,
+    pattern: BROWSER_PROFILE_PATH,
     scopes: ['code'],
   }),
   regexRule({
@@ -46,8 +51,9 @@ export const CREDENTIAL_RULES: Rule[] = [
     id: 'WALLET-001',
     name: 'Crypto wallet access',
     severity: 'critical',
+    buildStepSeverity: 'warning',
     description: 'Touches cryptocurrency wallet storage or key files.',
-    pattern: /\.electrum\b|wallet\.dat|\.config\/Exodus|\.ethereum\b|\.bitcoin\b/,
+    pattern: /\/\.(?:electrum|ethereum|bitcoin)\b|wallet\.dat|\.config\/Exodus/,
     scopes: ['code'],
   }),
 ];

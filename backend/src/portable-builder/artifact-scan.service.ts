@@ -51,14 +51,15 @@ export function parseScanDump(dump: string): ScannedArtifactFile[] {
   const files = new Map<string, ScannedArtifactFile>();
   let textFile: string | null = null;
   let textChunks: string[] = [];
-
   const flushText = (): void => {
     if (textFile === null) return;
+
     const name = textFile;
     const text = textChunks.join('').replace(/\n===END===$/, '');
     const existing = files.get(name);
     if (existing) existing.text = text;
     else files.set(name, { name, sha256: '', text });
+
     textFile = null;
     textChunks = [];
   };
@@ -72,6 +73,7 @@ export function parseScanDump(dump: string): ScannedArtifactFile[] {
       const existing = files.get(name);
       if (existing) existing.sha256 = sha256;
       else files.set(name, { name, sha256, text: null });
+
       continue;
     }
 
@@ -86,7 +88,9 @@ export function parseScanDump(dump: string): ScannedArtifactFile[] {
       else textChunks.push(`${line}\n`);
     }
   }
+
   flushText();
+
   return [...files.values()];
 }
 
@@ -121,19 +125,15 @@ export class ArtifactScanService {
       const changes = files
         .filter((file) => file.text !== null)
         .map((file) => fullFileDiff(file.name, file.text as string));
-      const findings = await this.diffScan.scanDiffs(
-        changes as MergeRequestDiffSchema[],
-        undefined,
-        'full-file',
-        undefined,
-        false,
-      );
+      const findings = await this.diffScan.scanDiffs(changes as MergeRequestDiffSchema[], {
+        surface: 'full-file',
+        withLlm: false,
+      });
       const clamavDetections = await this.scanWithClamav(options);
       const virusTotal = withVirusTotal
         ? await this.virusTotalVerdicts(files, changes as MergeRequestDiffSchema[])
         : [];
       const infected = findings.length > 0 || (clamavDetections?.length ?? 0) > 0;
-
       return {
         status: infected ? 'findings' : 'clean',
         scannedFiles: files.length,
@@ -158,6 +158,7 @@ export class ArtifactScanService {
     buildId: number;
   }): Promise<ClamavDetection[] | undefined> {
     if (this.config.clamavImage === '') return undefined;
+
     const dbVolume = 'pb-clamav-db';
     const scratchVolume = `pb-scan-${options.buildId}`;
     try {
@@ -189,6 +190,7 @@ export class ArtifactScanService {
       const chunks: string[] = [];
       const clamavExit = await this.docker.startAndWait(clamav, (chunk) => chunks.push(chunk));
       if (clamavExit !== 0) throw new Error(`clamscan exited with code ${clamavExit}`);
+
       return parseClamavOutput(chunks.join(''));
     } catch (err) {
       this.pino.warn({ err }, 'ClamAV scan failed');
@@ -222,6 +224,7 @@ export class ArtifactScanService {
       }
     });
     if (exitCode !== 0) throw new Error(`Artifact sandbox exited with code ${exitCode}`);
+
     return chunks.join('');
   }
 
@@ -230,15 +233,20 @@ export class ArtifactScanService {
     changes: MergeRequestDiffSchema[],
   ): Promise<VtIndicatorReport[]> {
     if (!this.virustotal.enabled) return [];
+
     const indicators = new Map<string, ScanIndicator>();
     for (const file of files.filter((candidate) => candidate.text === null && candidate.sha256 !== '')) {
       indicators.set(file.sha256, { type: 'file', value: file.sha256, context: file.name });
     }
+
     for (const indicator of extractIndicators(changes)) {
       if (indicators.size >= MAX_INDICATORS_PER_MR) break;
+
       indicators.set(`${indicator.type}:${indicator.value}`, indicator);
     }
+
     if (indicators.size === 0) return [];
+
     return this.virustotal.reportOn([...indicators.values()].slice(0, MAX_INDICATORS_PER_MR));
   }
 }

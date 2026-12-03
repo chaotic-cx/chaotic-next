@@ -1,5 +1,4 @@
-import { isCommentLine, isInScope, scannableLines } from './diff-utils';
-import { type Rule } from './rule';
+import { lineHits, type Rule } from './rule';
 
 const RM_RECURSIVE = /\brm\s[^;&|]*?(?:-[a-z]*r[a-z]*\b|--recursive\b)/i;
 const RM_FORCED = /(?:^|\s)(?:-[a-z]*f[a-z]*\b|--force\b)/i;
@@ -18,26 +17,20 @@ export const DESTRUCTIVE_RULES: Rule[] = [
   {
     id: 'CAUR-DESTRUCTIVE',
     name: 'Destructive filesystem command',
-    severity: 'critical',
+    severity: 'warning',
     description:
       'Runs a destructive command: recursive-force rm against system or home paths, recursive rm inside an install scriptlet, or a disk-wiping tool.',
     informational: true,
-    countsTowardMalwareScan: false,
-    check(change) {
-      if (!isInScope(change, ['code'])) return null;
 
-      const installScript = isInScope(change, ['install']);
-      for (const line of scannableLines(change)) {
-        if (isCommentLine(line.text)) continue;
-
-        const destructive =
-          DISK_WIPE.test(line.text) ||
-          (RM_RECURSIVE.test(line.text) &&
-            (installScript || (RM_FORCED.test(line.text) && SENSITIVE_TARGET.test(line.text))));
-        if (destructive) return { line: line.line, match: line.text.trim() };
-      }
-
-      return null;
+    check(file) {
+      const isScriptlet = file.isInScope(['install']);
+      return lineHits(
+        file,
+        ['code'],
+        ({ text }) =>
+          DISK_WIPE.test(text) ||
+          (RM_RECURSIVE.test(text) && (isScriptlet || (RM_FORCED.test(text) && SENSITIVE_TARGET.test(text)))),
+      );
     },
   },
 ];

@@ -46,7 +46,11 @@ function scannedCase(root: string, name: string): MergeRequestDiffSchema[] {
 }
 
 async function scanCase(root: string, name: string) {
-  const findings = await service.scanDiffs(scannedCase(root, name), dependencyPresent, 'full-file', undefined, false);
+  const findings = await service.scanDiffs(scannedCase(root, name), {
+    isDepPresent: dependencyPresent,
+    surface: 'full-file',
+    withLlm: false,
+  });
   return { findings, ruleIds: findings.map((finding) => finding.ruleId), verdict: service.autoFlagVerdict(findings) };
 }
 

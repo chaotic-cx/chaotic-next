@@ -435,12 +435,9 @@ export class GitlabMergeRequestService implements OnModuleInit, OnApplicationShu
         }
 
         const diffs = diffsByIid.get(mr.iid) ?? [];
-        const scanFindings = await this.diffScanService.scanDiffs(
-          diffs,
-          undefined,
-          'mr-diff',
-          this.aurScanService.packageDependencies.bind(this.aurScanService),
-        );
+        const scanFindings = await this.diffScanService.scanDiffs(diffs, {
+          fetchAurDependencies: this.aurScanService.packageDependencies.bind(this.aurScanService),
+        });
         // GitLab computes diffs of fresh MRs asynchronously, and a failed fetch also yields none: retry on the next fetch.
         if (diffs.length > 0) {
           this.mrDataCache.set(mr.iid, { updatedAt: mr.updated_at, diffs, scanFindings });

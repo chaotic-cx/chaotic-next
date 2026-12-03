@@ -1,6 +1,6 @@
-import { deobfuscateLine, isCommentLine, isInScope, maskedVisibleLines, scannableLines } from './diff-utils';
-import { regexRule, type Rule } from './rule';
-import { feedsRunner, isDownloader, shellPipelines } from './shell-pipeline';
+import { lineHit, lineHits, regexRule, type Rule } from './rule';
+import { type ScannedLine } from './scanned-line';
+import { feedsRunner, isDownloader } from './shell-pipeline';
 
 /** `name=$(…)` or ``name=`…` ``, also with `local`, `export`, `declare` or `readonly` in front. */
 const SUBSTITUTION_ASSIGNMENT =
@@ -12,23 +12,22 @@ const INLINE_FETCH =
 /** Calls that run fetched content as code or as a command. */
 const INLINE_RUN = /\bexec\s*\(|\beval\b|\bsystem\s*\(|\bos\.system\b|\bsubprocess\b/;
 
-/** Checks the raw and the deobfuscated line, so `cu""rl … | ba""sh` is found too. */
-function pipesPayloadIntoRunner(text: string): boolean {
-  return [text, deobfuscateLine(text)].some((variant) => shellPipelines(variant).some(feedsRunner));
-}
-
 /** The variable name when the line assigns the output of a download, otherwise null. */
-function downloadedVariable(text: string): string | null {
-  const name = text.match(SUBSTITUTION_ASSIGNMENT)?.[1];
+function downloadedVariable(line: ScannedLine): string | null {
+  const name = line.text.match(SUBSTITUTION_ASSIGNMENT)?.[1];
   if (name === undefined) return null;
 
-  const downloads = shellPipelines(text).some((pipeline) => pipeline.some(isDownloader));
-  return downloads ? name : null;
+  return line.pipelines.some((pipeline) => pipeline.some(isDownloader)) ? name : null;
 }
 
 function referencesVariable(text: string, name: string): boolean {
   return new RegExp(`\\$\\{?${name}\\b`).test(text);
 }
+
+/**
+ * Also finds pipes inside strings of other languages, such as `os.system("curl … | sh")`.
+ */
+const DOWNLOAD_TO_SHELL = /\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+|doas\s+)?(?:ba|da|z)?sh\b/i;
 
 const PIPE_EXEC_RULE: Rule = {
   id: 'CAUR-PIPE-EXEC',
@@ -36,12 +35,8 @@ const PIPE_EXEC_RULE: Rule = {
   severity: 'critical',
   description:
     'Pipes downloaded or decoded content into a shell or interpreter, also through extra stages such as curl … | base64 -d | bash. The payload never exists as a reviewable file.',
-  check(change) {
-    if (!isInScope(change, ['code'])) return null;
-
-    const hit = scannableLines(change).find((line) => !isCommentLine(line.text) && pipesPayloadIntoRunner(line.text));
-    return hit ? { line: hit.line, match: hit.text.trim() } : null;
-  },
+  check: (file) =>
+    lineHits(file, ['code'], (line) => line.matches(DOWNLOAD_TO_SHELL) || line.pipelines.some(feedsRunner)),
 };
 
 const EVAL_DOWNLOAD_RULE: Rule = {
@@ -50,34 +45,32 @@ const EVAL_DOWNLOAD_RULE: Rule = {
   severity: 'critical',
   description:
     'Stores the output of curl or wget in a variable and passes that variable to eval, so remote content runs as shell code.',
-  check(change) {
-    if (!isInScope(change, ['code'])) return null;
+  check(file) {
+    if (!file.isInScope(['code'])) return [];
 
-    const lines = maskedVisibleLines(change).filter((line) => !isCommentLine(line.text));
-    const assignments = lines
-      .map((line) => ({ ...line, name: downloadedVariable(line.text) }))
-      .filter((line): line is typeof line & { name: string } => line.name !== null);
-    if (assignments.length === 0) return null;
+    const lines = file.maskedLines.filter((line) => !line.isComment);
+    const downloads = lines.flatMap((line) => {
+      const name = downloadedVariable(line);
+      return name === null ? [] : [{ line, name }];
+    });
+    return lines
+      .filter((line) => EVAL_COMMAND.test(line.text))
+      .flatMap((line) => {
+        const source = downloads.find(
+          (download) =>
+            download.line.line < line.line &&
+            (download.line.added || line.added) &&
+            referencesVariable(line.text, download.name),
+        );
+        if (!source) return [];
 
-    for (const line of lines) {
-      if (!EVAL_COMMAND.test(line.text)) continue;
-
-      const source = assignments.find(
-        (assignment) =>
-          assignment.line < line.line &&
-          (assignment.added || line.added) &&
-          referencesVariable(line.text, assignment.name),
-      );
-      if (source) {
-        return {
-          line: line.line,
-          match: line.text.trim(),
-          note: `Evaluates $${source.name}, assigned from a download on line ${source.line}`,
-        };
-      }
-    }
-
-    return null;
+        return [
+          {
+            ...lineHit(line),
+            note: `Evaluates $${source.name}, assigned from a download on line ${source.line.line}`,
+          },
+        ];
+      });
   },
 };
 
@@ -92,20 +85,6 @@ const pasteHostsPattern = new RegExp(
 );
 
 export const DOWNLOAD_EXECUTE_RULES: Rule[] = [
-  regexRule({
-    id: 'DLE-001',
-    name: 'Curl piped into a shell',
-    severity: 'critical',
-    description: 'Downloads remote content and executes it immediately.',
-    pattern: /\bcurl\b[^|]*\|\s*(?:sudo\s+|doas\s+)?(?:ba|da|z)?sh\b/i,
-  }),
-  regexRule({
-    id: 'DLE-002',
-    name: 'Wget piped into a shell',
-    severity: 'critical',
-    description: 'Downloads remote content and executes it immediately.',
-    pattern: /\bwget\b[^|]*\|\s*(?:sudo\s+|doas\s+)?(?:ba|da|z)?sh\b/i,
-  }),
   regexRule({
     id: 'DLE-003',
     name: 'Download then execute',

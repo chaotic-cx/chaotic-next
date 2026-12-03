@@ -1,4 +1,17 @@
-import { regexRule, type Rule } from './rule';
+import { lineHit, matchingLines, regexRule, type Rule } from './rule';
+import { type ScannedFile } from './scanned-file';
+
+const SOCKET_CREATION = /\bsocket\.socket\(/i;
+const PTY_SHELL = /\bpty\.spawn\(\s*\[?\s*["'][^"']*sh\b/i;
+/**
+ * Connects a process to a socket, or runs a shell or a command string.
+ */
+const SHELL_WIRING =
+  /\bdup2\(|\bpty\.(?:spawn|fork)\(|\bos\.(?:system|popen)\(|\bshell\s*=\s*True\b|["'](?:(?:\/usr)?\/bin\/)?(?:ba|da|k|z)?sh\b|(?<![\w.])(?:exec|eval)\(/;
+
+function hasShellWiring(file: ScannedFile): boolean {
+  return file.maskedLines.some((line) => !line.isComment && line.matches(SHELL_WIRING));
+}
 
 export const REVERSE_SHELL_RULES: Rule[] = [
   regexRule({
@@ -15,13 +28,18 @@ export const REVERSE_SHELL_RULES: Rule[] = [
     description: 'Netcat executed with a command to run (-e / --exec) is a classic reverse shell pattern.',
     pattern: /\bn(?:c|cat|etcat)\b[^\n]*\s(?:-{1,2}e\b|--exec\b)/,
   }),
-  regexRule({
+  {
     id: 'SHELL-003',
     name: 'Python reverse shell',
     severity: 'critical',
-    description: 'Raw sockets or PTY spawning in Python are typical reverse shell ingredients.',
-    pattern: /socket\.socket\(|pty\.spawn/i,
-  }),
+    description:
+      'Spawns a shell on a PTY, or opens a raw socket in a file that also runs commands. A raw socket alone is reported as a warning.',
+    check: (file) =>
+      matchingLines(file, ['any'], (line) => line.matches(SOCKET_CREATION) || line.matches(PTY_SHELL)).map((line) => ({
+        ...lineHit(line),
+        severity: hasShellWiring(file) ? undefined : 'warning',
+      })),
+  },
   regexRule({
     id: 'SHELL-004',
     name: 'Socat shell',

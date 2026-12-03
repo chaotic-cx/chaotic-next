@@ -1,23 +1,16 @@
-import { type MergeRequestDiffSchema } from '@gitbeaker/core';
 import { posix } from 'node:path';
+import { extractScalarVars, substituteVars } from '../pkgbuild';
 import {
-  extractScalarVars,
-  FUNCTION_BODY_END,
-  FUNCTION_DEFINITION,
-  stripInlineComment,
-  substituteVars,
-} from '../pkgbuild';
-import {
-  addedLines,
   DATA_BINARY_EXTENSIONS,
   fileExtension,
   hasBinaryContent,
   hasBinaryExtension,
   INSTALL_SCRIPT_PATTERN,
-  removedLineTexts,
   SYSTEMD_UNIT_PATTERN,
 } from './diff-utils';
-import { type GroupRuleHit, regexRule, type Rule } from './rule';
+import { type GroupRule, type GroupRuleHit, lineHit, regexRule, type Rule } from './rule';
+import { type ScannedFile } from './scanned-file';
+import { functionRegions, stripInlineComment } from './shell-text';
 
 /** Rules that reason about old-vs-new context, which full-file scans cannot provide. */
 const MR_DIFF_ONLY = ['mr-diff'] as const;
@@ -36,48 +29,33 @@ const PACKAGE_FUNCTION = /^package_([A-Za-z0-9_.+@-]+)\s*\(/;
  * The check needs proof that the file list is complete: a package without its
  * .SRCINFO in the scan (failed tree listing) is skipped.
  */
-function missingInstallScriptHits(changes: MergeRequestDiffSchema[]): GroupRuleHit[] {
-  const live = changes.filter((change) => !change.deleted_file);
-  const hits: GroupRuleHit[] = [];
-  for (const pkgChange of live.filter((change) => posix.basename(change.new_path) === PKGBUILD_FILE)) {
-    const directory = posix.dirname(pkgChange.new_path);
-    const present = new Set(
-      live
-        .filter((change) => posix.dirname(change.new_path) === directory)
-        .map((change) => posix.basename(change.new_path)),
-    );
-    if (!present.has(SRCINFO_FILE)) continue;
-
-    hits.push(...unresolvedInstallLines(pkgChange, present));
-  }
-
-  return hits;
+function missingInstallScriptHits(files: readonly ScannedFile[]): GroupRuleHit[] {
+  return files
+    .filter((file) => file.name === PKGBUILD_FILE)
+    .flatMap((pkgbuild) => {
+      const siblings = files.filter((file) => file.directory === pkgbuild.directory);
+      const present = new Set(siblings.map((file) => file.name));
+      return present.has(SRCINFO_FILE) ? unresolvedInstallLines(pkgbuild, present) : [];
+    });
 }
 
-function unresolvedInstallLines(pkgChange: MergeRequestDiffSchema, present: ReadonlySet<string>): GroupRuleHit[] {
-  const lines = addedLines(pkgChange);
-  const vars = extractScalarVars(lines.map((line) => line.text).join('\n'));
-  const hits: GroupRuleHit[] = [];
-  let packageName: string | null = null;
-  for (const line of lines) {
-    const text = stripInlineComment(line.text);
-    if (FUNCTION_DEFINITION.test(text) || FUNCTION_BODY_END.test(text)) {
-      packageName = text.match(PACKAGE_FUNCTION)?.[1] ?? null;
-      continue;
-    }
+function unresolvedInstallLines(pkgbuild: ScannedFile, present: ReadonlySet<string>): GroupRuleHit[] {
+  const vars = extractScalarVars(pkgbuild.addedLines.map((line) => line.text).join('\n'));
+  return functionRegions(pkgbuild.addedLines).flatMap((region) => {
+    const packageName = region[0]?.text.match(PACKAGE_FUNCTION)?.[1] ?? null;
+    return region.flatMap((line) => {
+      const scriptName = installScriptName(stripInlineComment(line.text), vars, packageName);
+      if (scriptName === null || present.has(posix.basename(scriptName))) return [];
 
-    const scriptName = installScriptName(text, vars, packageName);
-    if (scriptName === null || present.has(posix.basename(scriptName))) continue;
-
-    hits.push({
-      file: pkgChange.new_path,
-      line: line.line,
-      match: line.text.trim(),
-      note: `Install script "${scriptName}" is not part of the package`,
+      return [
+        {
+          ...lineHit(line),
+          file: pkgbuild.path,
+          note: `Install script "${scriptName}" is not part of the package`,
+        },
+      ];
     });
-  }
-
-  return hits;
+  });
 }
 
 /**
@@ -129,45 +107,36 @@ export const PERSISTENCE_RULES: Rule[] = [
     description:
       'Adds or ships a new .install or .hook file. These scriptlets run as root on every user machine during package install/upgrade and were the injection point of the 2026 AUR malware campaign.',
     informational: true,
-    countsTowardMalwareScan: false,
-    check(change) {
-      if (change.deleted_file || !INSTALL_SCRIPT_PATTERN.test(change.new_path)) return null;
-      /**
-       * Modifications of an existing scriptlet are CAUR-INSTALL-CHANGED's job;
-       * full-file scans have no removed lines and flag the shipped scriptlet.
-       */
-      if (removedLineTexts(change).length > 0) return null;
-      if (!addedLines(change)[0]) return null;
 
-      return {
-        line: 1,
-        match: change.new_path,
-        note: change.new_file ? 'New install scriptlet' : 'Install scriptlet present',
-      };
+    check(file) {
+      if (!INSTALL_SCRIPT_PATTERN.test(file.path)) return [];
+      /**
+       * Modifications of an existing scriptlet are CAUR-INSTALL-CHANGED's job.
+       * Full-file scans have no removed lines and flag the shipped scriptlet.
+       */
+      if (file.removedTexts.length > 0 || file.addedLines.length === 0) return [];
+
+      return [
+        {
+          line: 1,
+          match: file.path,
+          note: file.isNew ? 'New install scriptlet' : 'Install scriptlet present',
+        },
+      ];
     },
-  },
-  {
-    id: 'CAUR-INSTALL-MISSING',
-    name: 'Install script missing',
-    severity: 'warning',
-    description:
-      'The PKGBUILD names an install script with install= that the package does not contain. pacman runs whatever file ends up under that name as root.',
-    runsOn: FULL_FILE_ONLY,
-    check: () => null,
-    checkGroup: missingInstallScriptHits,
   },
   {
     id: 'CAUR-INSTALL-CHANGED',
     name: 'Install scriptlet modified',
     severity: 'info',
+    informational: true,
     runsOn: MR_DIFF_ONLY,
     description:
       'Modifies an existing .install or .hook file. These scriptlets run as root on user machines. Examine each line.',
-    check(change) {
-      if (change.new_file || change.deleted_file || !INSTALL_SCRIPT_PATTERN.test(change.new_path)) return null;
+    check(file) {
+      if (file.isNew || !INSTALL_SCRIPT_PATTERN.test(file.path)) return [];
 
-      const firstAdded = addedLines(change)[0];
-      return firstAdded ? { line: firstAdded.line, match: change.new_path } : null;
+      return file.addedLines.slice(0, 1).map((line) => ({ line: line.line, match: file.path }));
     },
   },
   {
@@ -177,18 +146,16 @@ export const PERSISTENCE_RULES: Rule[] = [
     runsOn: MR_DIFF_ONLY,
     description:
       'Adds a binary blob to the repository. Binaries cannot be reviewed as text and can hide arbitrary payloads. Build packages from source, or download sources with source=() and checksums. Committed archives and images are reported as a warning.',
-    check(change) {
-      if (change.deleted_file) return null;
-
-      const binary = hasBinaryContent(change) || (change.new_file && hasBinaryExtension(change.new_path));
-      if (!binary) return null;
+    check(file) {
+      const binary = hasBinaryContent(file.diff) || (file.isNew && hasBinaryExtension(file.path));
+      if (!binary) return [];
 
       /**
        * Unknown or executable binary content stays critical; data blobs like committed
        * patch archives are merely unreviewable and drop to a warning.
        */
-      const severity = DATA_BINARY_EXTENSIONS.has(fileExtension(change.new_path)) ? 'warning' : undefined;
-      return { line: 1, match: change.new_path, note: 'Binary content', severity };
+      const severity = DATA_BINARY_EXTENSIONS.has(fileExtension(file.path)) ? 'warning' : undefined;
+      return [{ line: 1, match: file.path, note: 'Binary content', severity }];
     },
   },
   {
@@ -198,25 +165,21 @@ export const PERSISTENCE_RULES: Rule[] = [
     runsOn: MR_DIFF_ONLY,
     description:
       'Adds a systemd .service or .timer unit. Units grant persistence on user machines and their ExecStart must be reviewed carefully; the unit contents themselves are scanned by the persistence content rules.',
-    check(change) {
-      if (change.new_file && SYSTEMD_UNIT_PATTERN.test(change.new_path)) {
-        return { line: 1, match: change.new_path, note: 'New systemd unit' };
-      }
-
-      return null;
-    },
+    check: (file) =>
+      file.isNew && SYSTEMD_UNIT_PATTERN.test(file.path)
+        ? [{ line: 1, match: file.path, note: 'New systemd unit' }]
+        : [],
   },
   regexRule({
     id: 'PERSIST-001',
     name: 'Systemctl service activation',
-    severity: 'critical',
+    severity: 'warning',
     description:
       'Enables or starts systemd services from a script. Attackers use services for persistence. A daemon-reload alone is reported separately as info.',
     pattern: /\bsystemctl\b[^\n]*\b(?:enable|start)\b/,
     scopes: ['code'],
     skipQuoted: true,
     informational: true,
-    countsTowardMalwareScan: false,
   }),
   regexRule({
     id: 'CAUR-DAEMON-RELOAD',
@@ -228,7 +191,6 @@ export const PERSISTENCE_RULES: Rule[] = [
     scopes: ['code'],
     skipQuoted: true,
     informational: true,
-    countsTowardMalwareScan: false,
   }),
   regexRule({
     id: 'PERSIST-002',
@@ -243,14 +205,13 @@ export const PERSISTENCE_RULES: Rule[] = [
     id: 'CAUR-TIMER-UNIT',
     name: 'Systemd timer unit shipped',
     severity: 'info',
+    informational: true,
     description:
       'Ships a systemd timer unit file. Timers grant recurring execution on user machines; check what the paired service runs.',
-    check(change) {
-      if (!SYSTEMD_UNIT_PATTERN.test(change.new_path)) return null;
-
-      const hit = addedLines(change).find((line) => TIMER_KEYWORD_PATTERN.test(line.text));
-      return hit ? { line: hit.line, match: hit.text.trim() } : null;
-    },
+    check: (file) =>
+      SYSTEMD_UNIT_PATTERN.test(file.path)
+        ? file.addedLines.filter((line) => TIMER_KEYWORD_PATTERN.test(line.text)).map(lineHit)
+        : [],
   },
   regexRule({
     id: 'CAUR-CRON-MODIFY',
@@ -288,18 +249,16 @@ export const PERSISTENCE_RULES: Rule[] = [
     severity: 'critical',
     description:
       'Combines Restart=always with an unusually long restart delay, the restart-persistence signature of the 2026 AUR malware campaign. Restart=always alone is normal service hardening.',
-    check(change) {
-      const lines = addedLines(change);
-      if (!lines.some((line) => RESTART_ALWAYS_PATTERN.test(line.text))) return null;
-
-      const delayLine = lines.find((line) => RESTART_DELAY_PATTERN.test(line.text));
-      return delayLine ? { line: delayLine.line, match: delayLine.text.trim() } : null;
-    },
+    check: ({ addedLines }) =>
+      addedLines.some((line) => RESTART_ALWAYS_PATTERN.test(line.text))
+        ? addedLines.filter((line) => RESTART_DELAY_PATTERN.test(line.text)).map(lineHit)
+        : [],
   },
   regexRule({
     id: 'PERSIST-004',
     name: 'Boot script modification',
     severity: 'critical',
+    buildStepSeverity: 'warning',
     description: 'Modifies boot-time or login-time scripts, which run with user or root privileges automatically.',
     // Paths below $pkgdir end up inside the package; only writes to the live /etc count.
     pattern: /(?<!pkgdir[^\n]*)\/etc\/(?:rc\.local|profile\.d\/|profile\b)/,
@@ -312,7 +271,7 @@ export const PERSISTENCE_RULES: Rule[] = [
     description:
       'Writes a systemd unit into the live /etc/systemd/system directory instead of shipping it under $pkgdir. Units installed this way bypass pacman and survive package removal.',
     // Redirects like "cat <<EOF >/etc/systemd/system/x.service" land on the same line.
-    pattern: /(?<!pkgdir[^\n]*)\/etc\/systemd\/system\/\S*\.(?:service|timer|path|socket|target)\b/,
+    pattern: /(?<!pkgdir[^\n]*)\/etc\/systemd\/system\/\S*\.(?:service|timer|path|socket|target)\b(?!\.wants\b)/,
     scopes: ['code'],
     skipQuoted: true,
   }),
@@ -334,4 +293,16 @@ export const PERSISTENCE_RULES: Rule[] = [
       'References a systemd-*d-named binary that is not a real systemd component, a trick to hide malicious daemons from casual review.',
     pattern: SYSTEMD_MASQUERADE_PATTERN,
   }),
+];
+
+export const PERSISTENCE_GROUP_RULES: GroupRule[] = [
+  {
+    id: 'CAUR-INSTALL-MISSING',
+    name: 'Install script missing',
+    severity: 'warning',
+    description:
+      'The PKGBUILD names an install script with install= that the package does not contain. pacman runs whatever file ends up under that name as root.',
+    runsOn: FULL_FILE_ONLY,
+    checkGroup: missingInstallScriptHits,
+  },
 ];

@@ -1,4 +1,6 @@
 import { type MergeRequestDiffSchema } from '@gitbeaker/core';
+import { type Rule, type RuleHit } from './rule';
+import { type ScannedChange, ScannedFile } from './scanned-file';
 
 /** Builds a diff change with only the fields the scanner reads, filled with defaults. */
 export function makeChange(
@@ -29,5 +31,11 @@ export function addedOnlyDiff(lines: string[]): string {
 export function ruleById<T extends { id: string }>(rules: T[], id: string): T {
   const rule = rules.find((candidate) => candidate.id === id);
   if (!rule) throw new Error(`Rule ${id} not found in catalog`);
+
   return rule;
+}
+
+/** The first hit of a rule on a change, or null when the rule stays silent. */
+export function firstHit(rule: Rule, change: ScannedChange): RuleHit | null {
+  return rule.check(new ScannedFile(change))[0] ?? null;
 }

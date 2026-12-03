@@ -1,14 +1,12 @@
-import { type MergeRequestDiffSchema } from '@gitbeaker/core';
 import {
   extractArray,
   isReputable,
   type ParsedPkgbuild,
-  parsePkgbuild,
   type SourceEntry,
   unquote,
   VARIABLE_REFERENCE,
 } from '../pkgbuild';
-import { type Rule, type RuleHit } from './rule';
+import { entryHit, entryHits, type Rule, type RuleHit } from './rule';
 
 const GENERIC_FILE_HOST_SUFFIXES = [
   'anonfiles.com',
@@ -41,21 +39,21 @@ const SECOND_LEVEL_SUFFIXES = new Set([
   'co.za',
 ]);
 
+function hostNote(entry: SourceEntry): string {
+  return `Host: ${entry.host}`;
+}
+
 function isGenericFileHost(host: string): boolean {
   const onS3 = host.includes('.s3.') && host.endsWith('.amazonaws.com');
   return onS3 || GENERIC_FILE_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
 }
+
 /** Approximation of the registrable domain (last label pair, three for co.uk-style TLDs). */
 function registrableDomain(host: string): string {
   const labels = host.split('.');
   const lastTwo = labels.slice(-2).join('.');
   const labelCount = SECOND_LEVEL_SUFFIXES.has(lastTwo) ? 3 : 2;
   return labels.slice(-labelCount).join('.');
-}
-
-function firstEntry(change: MergeRequestDiffSchema, predicate: (entry: SourceEntry) => boolean): RuleHit | null {
-  const entry = parsePkgbuild(change)?.entries.find(predicate);
-  return entry ? { line: entry.line, match: entry.raw, note: `Host: ${entry.host}` } : null;
 }
 
 /**
@@ -79,7 +77,7 @@ function onlyReservedMetadataRemain(raw: string): boolean {
 
 /** Ordered strongest-first, so the first array present decides the verdict. */
 const STRONG_CHECKSUM_ARRAYS = ['b2sums', 'sha512sums', 'sha384sums', 'sha256sums', 'sha224sums'];
-const WEAK_CHECKSUM_ARRAYS = ['cksums', 'md5sums'];
+const WEAK_CHECKSUM_ARRAYS = ['sha1sums', 'cksums', 'md5sums'];
 const CHECKSUM_ARRAYS = [...STRONG_CHECKSUM_ARRAYS, ...WEAK_CHECKSUM_ARRAYS];
 const SKIP_CHECKSUM = 'SKIP';
 
@@ -95,15 +93,11 @@ const CHECKSUM_RULE: Rule = {
   description:
     'Downloaded sources are not fully verified by a strong checksum. Unverified sources let upstream changes or hijacked downloads reach the build silently.',
   informational: true,
-  countsTowardMalwareScan: false,
+
   runsOn: ['full-file'],
-  check(change) {
-    const parsed = parsePkgbuild(change);
-    if (!parsed) return null;
-    const note = checksumNote(parsed);
-    if (note === null) return null;
-    const entry = verifiableEntries(parsed.entries)[0];
-    return entry ? { line: entry.line, match: entry.raw, note } : { match: 'source=()', note };
+  check(file) {
+    const finding = file.pkgbuild && checksumFinding(file.pkgbuild);
+    return finding ? [finding] : [];
   },
 };
 
@@ -111,29 +105,26 @@ function isVerifiable(entry: SourceEntry): boolean {
   return !entry.isVcs && !COMMIT_SHA_IN_URL.test(entry.url) && !SIGNATURE_FILE.test(entry.url);
 }
 
-function verifiableEntries(entries: SourceEntry[]): SourceEntry[] {
-  return entries.filter(isVerifiable);
-}
+function checksumFinding(parsed: ParsedPkgbuild): RuleHit | null {
+  const firstVerifiable = parsed.entries.find(isVerifiable);
+  if (!firstVerifiable) return null;
 
-function checksumNote(parsed: ParsedPkgbuild): string | null {
-  if (verifiableEntries(parsed.entries).length === 0) return null;
-
-  for (const name of CHECKSUM_ARRAYS) {
-    const sums = extractArray(parsed.text, name);
-    if (sums === null || sums.length === 0) continue;
-    if (!STRONG_CHECKSUM_ARRAYS.includes(name)) return `sources are only covered by weak checksums (${name})`;
-    return skippedChecksumNote(parsed.entries, sums);
+  const name = CHECKSUM_ARRAYS.find((candidate) => (extractArray(parsed.text, candidate) ?? []).length > 0);
+  if (name === undefined) {
+    return { ...entryHit(firstVerifiable), note: 'no checksum array covers the downloaded sources' };
   }
-  return 'no checksum array covers the downloaded sources';
+  if (!STRONG_CHECKSUM_ARRAYS.includes(name)) {
+    return { ...entryHit(firstVerifiable), note: `sources are only covered by weak checksums (${name})` };
+  }
+
+  const skipped = skippedEntry(parsed.entries, extractArray(parsed.text, name) ?? []);
+  return skipped ? { ...entryHit(skipped), note: `checksum for "${sourceFileName(skipped)}" is SKIP` } : null;
 }
 
-function skippedChecksumNote(entries: SourceEntry[], sums: string[]): string | null {
-  if (sums.length !== entries.length) return null;
-  const index = entries.findIndex(
-    (entry, position) => isVerifiable(entry) && unquote(sums[position] ?? '').toUpperCase() === SKIP_CHECKSUM,
-  );
-  if (index === -1) return null;
-  return `checksum for "${sourceFileName(entries[index])}" is SKIP`;
+function skippedEntry(entries: SourceEntry[], sums: string[]): SourceEntry | undefined {
+  if (sums.length !== entries.length) return undefined;
+
+  return entries.find((entry, index) => isVerifiable(entry) && unquote(sums[index]).toUpperCase() === SKIP_CHECKSUM);
 }
 
 function sourceFileName(entry: SourceEntry): string {
@@ -171,10 +162,9 @@ export const PROVENANCE_RULES: Rule[] = [
     description:
       'Clones a git repository from a host outside the well-known forges and upstreams. Verify the repository actually belongs to the package.',
     informational: true,
-    countsTowardMalwareScan: false,
-    check(change) {
-      return firstEntry(change, (entry) => entry.isVcs && entry.host !== null && !isReputable(entry.host));
-    },
+
+    check: (file) =>
+      entryHits(file, (entry) => entry.isVcs && entry.host !== null && !isReputable(entry.host), hostNote),
   },
   {
     id: 'SRC-002',
@@ -183,10 +173,8 @@ export const PROVENANCE_RULES: Rule[] = [
     description:
       'Downloads from object storage or a file-drop host whose names are attacker-choosable, so the URL proves nothing about provenance.',
     informational: true,
-    countsTowardMalwareScan: false,
-    check(change) {
-      return firstEntry(change, (entry) => entry.host !== null && isGenericFileHost(entry.host));
-    },
+
+    check: (file) => entryHits(file, (entry) => entry.host !== null && isGenericFileHost(entry.host), hostNote),
   },
   {
     id: 'SRC-003',
@@ -195,21 +183,18 @@ export const PROVENANCE_RULES: Rule[] = [
     description:
       'Downloads from a host that matches neither the package url= domain nor a reputable forge. The CHAOS-RAT campaign smuggled payloads this way, disguised as patches.',
     informational: true,
-    countsTowardMalwareScan: false,
-    check(change) {
-      const parsed = parsePkgbuild(change);
-      if (!parsed?.urlHost) return null;
-      const upstreamDomain = registrableDomain(parsed.urlHost);
-      const entry = parsed.entries.find(
-        (candidate) =>
-          candidate.host !== null &&
-          !isReputable(candidate.host) &&
-          !isTrustedMirror(candidate.host) &&
-          registrableDomain(candidate.host) !== upstreamDomain,
+
+    check(file) {
+      const urlHost = file.pkgbuild?.urlHost;
+      if (!urlHost) return [];
+
+      const upstreamDomain = registrableDomain(urlHost);
+      return entryHits(
+        file,
+        ({ host }) =>
+          host !== null && !isReputable(host) && !isTrustedMirror(host) && registrableDomain(host) !== upstreamDomain,
+        ({ host }) => `Host ${host} vs upstream ${urlHost}`,
       );
-      return entry
-        ? { line: entry.line, match: entry.raw, note: `Host ${entry.host} vs upstream ${parsed.urlHost}` }
-        : null;
     },
   },
   {
@@ -219,14 +204,13 @@ export const PROVENANCE_RULES: Rule[] = [
     description:
       'A source entry still contains unresolved variables after PKGBUILD parsing, so its final download host can be neither determined nor reviewed. Verify where the download actually comes from.',
     informational: true,
-    countsTowardMalwareScan: false,
-    check(change) {
-      const parsed = parsePkgbuild(change);
-      const entry = parsed?.entries.find(
-        (candidate) => candidate.raw.includes('$') && !onlyReservedMetadataRemain(candidate.raw),
-      );
-      return entry ? { line: entry.line, match: entry.raw, note: 'Source contains unresolved variables' } : null;
-    },
+
+    check: (file) =>
+      entryHits(
+        file,
+        (entry) => entry.raw.includes('$') && !onlyReservedMetadataRemain(entry.raw),
+        () => 'Source contains unresolved variables',
+      ),
   },
   CHECKSUM_RULE,
 ];

@@ -32,7 +32,7 @@ describe('RuleDataService', () => {
 
   it('registers itself as the rule-data store when a repository is available', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('payload', { status: 200 })));
-    const { remoteDataLoader } = await import('./rules/rule');
+    const { remoteDataLoader } = await import('./rules/remote-data');
     service.onModuleInit();
 
     const loader = remoteDataLoader<string>({
