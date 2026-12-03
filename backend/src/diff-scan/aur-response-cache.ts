@@ -4,7 +4,7 @@ const MAX_ENTRIES = 500;
 const MAX_CACHED_BODY_BYTES = 2 * 1024 * 1024;
 
 interface CachedResponse {
-  body: string;
+  body: Uint8Array<ArrayBuffer>;
   contentType: string | null;
   expiresAt: number;
   status: number;
@@ -30,6 +30,7 @@ export class AurResponseCache {
       .then((response) => this.cacheResponse(url, response))
       .finally(() => this.inFlight.delete(url));
     this.inFlight.set(url, request);
+
     return toFetchResponse(await request);
   }
 
@@ -44,28 +45,32 @@ export class AurResponseCache {
       this.entries.delete(url);
       return null;
     }
+
     // Refresh recency so frequently scanned packages survive eviction.
     this.entries.delete(url);
     this.entries.set(url, entry);
+
     return entry;
   }
 
   private async cacheResponse(url: string, response: Response): Promise<CachedResponse> {
-    const body = await response.text();
+    const body = new Uint8Array(await response.arrayBuffer());
     const entry: CachedResponse = {
       body,
       contentType: response.headers.get('content-type'),
       expiresAt: Date.now() + (response.ok ? CACHE_TTL_MS : FAILURE_TTL_MS),
       status: response.status,
     };
-    if (body.length <= MAX_CACHED_BODY_BYTES) {
+    if (body.byteLength <= MAX_CACHED_BODY_BYTES) {
       this.entries.set(url, entry);
       while (this.entries.size > MAX_ENTRIES) {
         const oldest = this.entries.keys().next();
         if (oldest.done) break;
+
         this.entries.delete(oldest.value);
       }
     }
+
     return entry;
   }
 }

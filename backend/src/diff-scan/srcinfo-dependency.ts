@@ -34,13 +34,13 @@ export function cleanDepName(raw: string): string {
 
 export function parseSrcinfoDepLine(text: string): SrcinfoDepMatch | null {
   if (isCommentLine(text)) return null;
+
   const match = text.match(SRCINFO_DEP_PATTERN);
   if (!match) return null;
 
   const type = match[1].toLowerCase() as 'depends' | 'makedepends' | 'checkdepends';
   const rawValue = match[2].trim();
   const depName = cleanDepName(rawValue);
-
   if (!depName || !DEP_NAME_PATTERN.test(depName)) return null;
 
   return { type, rawValue, depName };
@@ -125,13 +125,16 @@ export function selfProvidedDepNames(change: Pick<MergeRequestDiffSchema, 'diff'
   const names = new Set<string>();
   for (const text of visibleFileLines(change).values()) {
     if (isCommentLine(text)) continue;
+
     const match = text.match(SRCINFO_PACKAGE_DECLARATION_PATTERN);
     if (!match) continue;
+
     const name = cleanDepName(match[1]);
     if (name && DEP_NAME_PATTERN.test(name)) {
       names.add(name);
     }
   }
+
   return names;
 }
 
@@ -146,18 +149,22 @@ export async function scanSrcinfoDependencies(
   const checkedDeps = new Set<string>();
   const selfProvided = selfProvidedDepNames(change);
 
-  for (const line of addedLines(change)) {
+  const depLines = addedLines(change).flatMap((line) => {
     const parsed = parseSrcinfoDepLine(line.text);
-    if (!parsed) continue;
-
-    const { depName } = parsed;
+    return parsed ? [{ line, depName: parsed.depName }] : [];
+  });
+  const present = await presenceByName(
+    depLines.map(({ depName }) => depName).filter((depName) => !selfProvided.has(depName)),
+    isDepPresent,
+  );
+  for (const { line, depName } of depLines) {
     if (checkedDeps.has(depName)) continue;
+
     checkedDeps.add(depName);
 
     if (selfProvided.has(depName)) continue;
 
-    const exists = await isDepPresent(depName);
-    if (!exists) {
+    if (!present.get(depName)) {
       findings.push({
         ruleId: 'CAUR-UNRESOLVED-DEPENDENCY',
         ruleName: 'Unresolved AUR dependency in .SRCINFO',
@@ -209,18 +216,21 @@ async function findTransitiveMissingDeps(
 
   const walk = async (name: string, chain: string[]): Promise<void> => {
     if (checkedDeps.has(name)) return;
+
     checkedDeps.add(name);
 
     const deps = await fetchAurDependencies(name);
     if (!deps) return;
 
-    for (const rawDep of deps) {
-      const dep = cleanDepName(rawDep);
-      if (!dep || !DEP_NAME_PATTERN.test(dep)) continue;
+    const candidates = deps.map(cleanDepName).filter((dep) => DEP_NAME_PATTERN.test(dep));
+    const present = await presenceByName(
+      candidates.filter((dep) => !checkedDeps.has(dep)),
+      isDepPresent,
+    );
+    for (const dep of candidates) {
       if (checkedDeps.has(dep)) continue;
 
-      const present = await isDepPresent(dep);
-      if (present) {
+      if (present.get(dep)) {
         checkedDeps.add(dep);
         continue;
       }
@@ -231,5 +241,15 @@ async function findTransitiveMissingDeps(
   };
 
   await walk(packageName, []);
+
   return missing;
+}
+
+async function presenceByName(
+  depNames: string[],
+  isDepPresent: (depName: string) => Promise<boolean>,
+): Promise<Map<string, boolean>> {
+  const unique = [...new Set(depNames)];
+  const results = await Promise.all(unique.map((depName) => isDepPresent(depName)));
+  return new Map(unique.map((depName, index) => [depName, results[index]]));
 }

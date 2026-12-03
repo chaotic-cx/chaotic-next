@@ -28,18 +28,17 @@ import { AurResponseCache } from './aur-response-cache';
 import { DiffScanService } from './diff-scan.service';
 import { extractIndicators, type ScanIndicator } from './indicators';
 import { parsePkgbuild } from './pkgbuild';
+import { MAX_REPO_FILES, type RepoFiles, splitTextFiles, toRepoFile } from './repo-files';
 import { maskEchoHeredocs } from './rules/diff-utils';
+import { readTarGz, type TarEntry } from './tar-archive';
 import { VirustotalService } from './virustotal.service';
 
 const AUR_INFO_URL = 'https://aur.archlinux.org/rpc/v5/info';
 const AUR_SEARCH_URL = 'https://aur.archlinux.org/rpc/v5/search';
 const AUR_PACKAGE_URL = 'https://aur.archlinux.org/packages';
-const AUR_FILE_URL = 'https://aur.archlinux.org/cgit/aur.git/plain';
-const AUR_CGIT_TREE_URL = 'https://aur.archlinux.org/cgit/aur.git/tree';
-const REPO_TREE_MAX_DEPTH = 3;
+const AUR_SNAPSHOT_URL = 'https://aur.archlinux.org/cgit/aur.git/snapshot';
+const MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 const AUR_FETCH_TIMEOUT_MS = 15_000;
-const MAX_SCANNED_FILES = 10;
-const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAINTAINER_NOVICE_TENURE_MS = 180 * 24 * 60 * 60 * 1000;
 const INFO_BATCH_WINDOW_MS = 50;
 const INFO_BATCH_SIZE = 50;
@@ -48,6 +47,10 @@ const MAINTAINER_LOOKUP_CONCURRENCY = 3;
 const MAX_RECENT_SCANS = 10;
 const SECONDS_TO_MS = 1000;
 const HTTP_SERVER_ERROR_MIN = 500;
+
+interface PackageFiles extends RepoFiles {
+  pkgbuild: string;
+}
 
 export interface AurScanOptions {
   /**
@@ -116,6 +119,7 @@ export class AurScanService {
 
   async getMetrics(): Promise<Record<AurScanSource, number> & { total: number }> {
     if (!this.metricRepository) return { anonymous: 0, authorized: 0, automated: 0, total: 0 };
+
     const rows = await this.metricRepository
       .createQueryBuilder('m')
       .select('m.source', 'source')
@@ -124,6 +128,7 @@ export class AurScanService {
       .getRawMany<{ source: AurScanSource; count: string }>();
     const map = { anonymous: 0, authorized: 0, automated: 0 } as Record<AurScanSource, number>;
     for (const row of rows) map[row.source] = Number(row.count);
+
     return { ...map, total: map.anonymous + map.authorized + map.automated };
   }
 
@@ -133,6 +138,7 @@ export class AurScanService {
   }): Promise<{ packageName: string; count: string }[]> {
     const amount = clampInt(options.amount, 1, MAX_AMOUNT);
     if (!this.metricRepository) return [];
+
     const query = this.metricRepository
       .createQueryBuilder('m')
       .select('m.packageName', 'packageName')
@@ -143,6 +149,7 @@ export class AurScanService {
     if (options.days !== undefined) {
       query.where('m.createdAt > :date', { date: nDaysInPast(clampInt(options.days, 1, MAX_DAYS_WINDOW)) });
     }
+
     return query.getRawMany();
   }
 
@@ -169,43 +176,40 @@ export class AurScanService {
     this.rememberScan(scan);
     this.pino.info({ packageName }, 'AUR scan started');
 
+    const phaseMs: Record<string, number> = {};
     try {
-      const pkgbuildText = await this.fetchPkgbuild(packageName);
-      scan.packageBase = pkgbuildText.packageBase;
-      const status = await this.maintainerStatus(pkgbuildText.info);
+      const info = await timed(phaseMs, 'info', () => this.fetchInfo(packageName));
+      if (!info?.PackageBase) throw new NotFoundException(`No AUR package named "${packageName}"`);
+
+      const packageBase = info.PackageBase;
+      scan.packageBase = packageBase;
+
+      const [status, packageFiles, commentPage] = await Promise.all([
+        timed(phaseMs, 'maintainers', () => this.maintainerStatus(info)),
+        timed(phaseMs, 'files', () => this.collectPackageFiles(packageBase)),
+        timed(phaseMs, 'comments', () => this.fetchCommentPage(packageBase)),
+      ]);
       scan.packageMeta = status.meta;
       scan.maintainers = status.maintainers;
       scan.maintainerChange = status.change ?? undefined;
 
-      const changes = [fullFileDiff('PKGBUILD', pkgbuildText.text)];
+      const changes = [fullFileDiff('PKGBUILD', packageFiles.pkgbuild)];
       const parsed = parsePkgbuild(changes[0]);
 
       // parsePkgbuild already resolves PKGBUILD variables, so sources are actual URLs.
       scan.sources = parsed?.entries.map((entry) => entry.raw) ?? [];
 
-      const { files, skippedBinaryFiles } = await this.collectRepoFiles(pkgbuildText.packageBase);
-
       // The PKGBUILD is part of the tree; ship exactly one copy (first) and scan it exactly once.
-      scan.sourceFiles = [
-        { name: 'PKGBUILD', content: pkgbuildText.text },
-        ...files.filter((file) => file.name !== 'PKGBUILD'),
-      ];
-      scan.skippedBinaryFiles = skippedBinaryFiles;
-
-      for (const file of files) {
-        if (file.name === 'PKGBUILD') continue;
-        changes.push(fullFileDiff(file.name, file.content));
-      }
+      const otherFiles = packageFiles.files.filter((file) => file.name !== 'PKGBUILD');
+      scan.sourceFiles = [{ name: 'PKGBUILD', content: packageFiles.pkgbuild }, ...otherFiles];
+      scan.skippedBinaryFiles = packageFiles.skippedBinaryFiles;
+      changes.push(...otherFiles.map((file) => fullFileDiff(file.name, file.content)));
       scan.scannedFiles = changes.map((change) => change.new_path);
 
       const withLlm = options?.withLlm ?? options?.withVirusTotal ?? true;
       scan.findings = this.dedupeFindings(
-        await this.diffScanService.scanDiffs(
-          changes,
-          undefined,
-          'full-file',
-          this.packageDependencies.bind(this),
-          withLlm,
+        await timed(phaseMs, 'rules', () =>
+          this.diffScanService.scanDiffs(changes, undefined, 'full-file', this.packageDependencies.bind(this), withLlm),
         ),
       );
 
@@ -213,9 +217,9 @@ export class AurScanService {
         scan.findings = scan.findings.filter((finding) => !isPromptingFinding(finding));
       }
 
-      scan.pkgTypes = classifyPkgbuild(pkgbuildText.text);
+      scan.pkgTypes = classifyPkgbuild(packageFiles.pkgbuild);
 
-      await this.appendCommentThreat(scan);
+      this.appendCommentThreat(scan, commentPage);
 
       const indicators = extractIndicators(
         changes.map((change) => ({ ...change, diff: maskEchoHeredocs(change.diff) })),
@@ -234,10 +238,12 @@ export class AurScanService {
       scan.error = err instanceof Error ? err.message : String(err);
       this.pino.warn({ err, packageName }, 'AUR scan failed');
     }
+
     this.pino.info(
       {
         packageName,
         durationMs: Date.now() - Date.parse(scan.startedAt),
+        phaseMs,
         findingCount: scan.findings.length,
       },
       'AUR scan finished',
@@ -247,7 +253,9 @@ export class AurScanService {
         this.pino.warn({ err, packageName }, 'Failed to save aur scan metric');
       });
     }
+
     this.scanUpdates.next({ ...scan });
+
     return { ...scan };
   }
 
@@ -264,20 +272,26 @@ export class AurScanService {
   }
 
   /** Best-effort community signal. An unavailable comment section never fails the scan. */
-  private async appendCommentThreat(scan: AurPackageScan): Promise<void> {
-    if (!scan.packageBase) return;
+  private async fetchCommentPage(packageBase: string): Promise<string | null> {
     try {
-      const page = await this.fetchAur(`${AUR_PACKAGE_URL}/${encodeURIComponent(scan.packageBase)}`);
-      if (!page.ok) {
-        this.pino.warn({ packageBase: scan.packageBase, status: page.status }, 'Comment page request failed');
-        return;
-      }
-      const verdict = evaluateCommentThreats(parseAurComments(await page.text()), scan.packageMeta);
-      if (!verdict) return;
-      scan.findings.push(commentThreatFinding(verdict, scan.packageBase));
+      const page = await this.fetchAur(`${AUR_PACKAGE_URL}/${encodeURIComponent(packageBase)}`);
+      if (page.ok) return await page.text();
+
+      this.pino.warn({ packageBase, status: page.status }, 'Comment page request failed');
     } catch (err) {
-      this.pino.debug({ err, packageBase: scan.packageBase }, 'Comment check unavailable');
+      this.pino.debug({ err, packageBase }, 'Comment check unavailable');
     }
+
+    return null;
+  }
+
+  private appendCommentThreat(scan: AurPackageScan, commentPage: string | null): void {
+    if (commentPage === null) return;
+
+    const verdict = evaluateCommentThreats(parseAurComments(commentPage), scan.packageMeta);
+    if (!verdict) return;
+
+    scan.findings.push(commentThreatFinding(verdict, scan.packageBase));
   }
 
   /** Packages missing from the AUR response are absent so callers retry them. */
@@ -299,11 +313,13 @@ export class AurScanService {
   async packageDependencies(packageName: string): Promise<string[] | null> {
     const info = await this.fetchInfo(packageName);
     if (!info?.PackageBase) return null;
+
     return info.Depends ?? [];
   }
 
   private async fetchInfos(packageNames: string[]): Promise<AurRpcPackage[]> {
     if (packageNames.length === 0) return [];
+
     try {
       const query = packageNames.map((name) => `arg[]=${encodeURIComponent(name)}`).join('&');
       const response = await this.fetchAur(`${AUR_INFO_URL}?${query}`);
@@ -311,6 +327,7 @@ export class AurScanService {
         this.pino.warn({ count: packageNames.length, status: response.status }, 'AUR multiinfo request failed');
         return [];
       }
+
       return ((await response.json()) as AurRpcInfoResponse).results ?? [];
     } catch (err) {
       this.pino.warn({ err, count: packageNames.length }, 'AUR multiinfo request failed');
@@ -341,6 +358,7 @@ export class AurScanService {
       const added = usernames.filter((username) => !previous.includes(username));
       const removed = previous.filter((username) => !usernames.includes(username));
       if (added.length === 0 && removed.length === 0) return null;
+
       return { previous, added, removed, detectedAt: new Date().toISOString() };
     } catch (err) {
       this.pino.warn({ err, packageName }, 'Maintainer snapshot failed');
@@ -385,24 +403,6 @@ export class AurScanService {
     }
   }
 
-  private async fetchPkgbuild(
-    packageName: string,
-  ): Promise<{ info: AurRpcPackage; packageBase: string; text: string }> {
-    const info = await this.fetchInfo(packageName);
-    if (!info?.PackageBase) throw new NotFoundException(`No AUR package named "${packageName}"`);
-
-    const mirrored = await this.aurMirror?.readTextFile(info.PackageBase, 'PKGBUILD');
-    if (mirrored && 'content' in mirrored) return { info, packageBase: info.PackageBase, text: mirrored.content };
-
-    const pkgbuild = await this.fetchAur(`${AUR_FILE_URL}/PKGBUILD?h=${encodeURIComponent(info.PackageBase)}`);
-    if (pkgbuild.status >= HTTP_SERVER_ERROR_MIN) {
-      throw new Error(`AUR web interface returned ${pkgbuild.status} for the PKGBUILD of ${packageName}`);
-    }
-
-    if (!pkgbuild.ok) throw new NotFoundException(`No PKGBUILD found for ${packageName}`);
-    return { info, packageBase: info.PackageBase, text: await pkgbuild.text() };
-  }
-
   private async collectMaintainers(info: AurRpcPackage): Promise<AurMaintainerInfo[]> {
     const usernames = [...new Set([info.Maintainer ?? '', ...(info.CoMaintainers ?? [])])].filter(
       (username) => username !== '',
@@ -417,6 +417,7 @@ export class AurScanService {
 
     const profile = await this.fetchMaintainerProfile(username, fallbackDate);
     this.maintainerProfiles.set(username, { profile, fetchedAt: Date.now() });
+
     return profile;
   }
 
@@ -442,7 +443,6 @@ export class AurScanService {
           ),
         );
       const novice = Date.now() - registeredDate.getTime() < MAINTAINER_NOVICE_TENURE_MS;
-
       return {
         username,
         packagesMaintained: results.length,
@@ -462,86 +462,53 @@ export class AurScanService {
     }
   }
 
-  /** Ships every textual file of the AUR repo; binary/oversized paths are reported instead. */
-  private async collectRepoFiles(packageBase: string): Promise<{
-    files: { name: string; content: string }[];
-    skippedBinaryFiles: string[];
-  }> {
-    const mirrored = await this.aurMirror?.readPackageFiles(packageBase);
-    if (mirrored) {
-      this.pino.debug({ packageBase, fileCount: mirrored.files.length }, 'Read repo files from local mirror');
-      return mirrored;
-    }
-    const paths = (await this.listRepoPaths(packageBase)).slice(0, MAX_SCANNED_FILES);
-    const fetched = await Promise.all(paths.map((path) => this.fetchRepoFile(path, packageBase)));
+  /**
+   * Ships every textual file of the AUR repo. Binary or oversized paths are reported instead.
+   * The AUR snapshot comes first because a mirror branch fetch takes 10-40 s.
+   */
+  private async collectPackageFiles(packageBase: string): Promise<PackageFiles> {
+    const snapshot = await this.fetchSnapshotEntries(packageBase);
+    if (snapshot) return packageFilesFromSnapshot(packageBase, snapshot);
 
-    const files: { name: string; content: string }[] = [];
-    const skippedBinaryFiles: string[] = [];
-    for (const [index, file] of fetched.entries()) {
-      const path = paths[index];
-      if (file === undefined) continue;
-      if ('binary' in file) {
-        skippedBinaryFiles.push(path);
-        continue;
-      }
-      files.push({ name: path, content: file.content });
-    }
-    return { files, skippedBinaryFiles };
+    this.pino.warn({ packageBase }, 'AUR snapshot unavailable, reading package files from mirror');
+    const mirrored = await this.readMirrorPackageFiles(packageBase);
+    if (mirrored) return mirrored;
+
+    throw new Error(`AUR web interface and mirror are unavailable for the PKGBUILD of ${packageBase}`);
   }
 
-  private async fetchRepoFile(
-    path: string,
-    packageBase: string,
-  ): Promise<{ content: string } | { binary: true } | undefined> {
-    const url = `${AUR_FILE_URL}/${path.split('/').map(encodeURIComponent).join('/')}?h=${encodeURIComponent(packageBase)}`;
+  private async readMirrorPackageFiles(packageBase: string): Promise<PackageFiles | undefined> {
+    const repoFiles = await this.aurMirror?.readPackageFiles(packageBase);
+    if (!repoFiles) return undefined;
+
+    const pkgbuild =
+      repoFiles.files.find((file) => file.name === 'PKGBUILD') ??
+      (await this.aurMirror?.readTextFile(packageBase, 'PKGBUILD'));
+    if (!pkgbuild || !('content' in pkgbuild)) return undefined;
+
+    return { pkgbuild: pkgbuild.content, ...repoFiles };
+  }
+
+  /**
+   * One snapshot request replaces per-file cgit requests, which AUR throttles to about one per second.
+   * Resolves to undefined when the snapshot is unavailable or unreadable.
+   */
+  private async fetchSnapshotEntries(packageBase: string): Promise<TarEntry[] | undefined> {
+    const response = await this.fetchAur(`${AUR_SNAPSHOT_URL}/${encodeURIComponent(packageBase)}.tar.gz`).catch(
+      (err: unknown) => {
+        this.pino.debug({ err, packageBase }, 'AUR snapshot request failed');
+        return undefined;
+      },
+    );
+    if (!response || response.status >= HTTP_SERVER_ERROR_MIN) return undefined;
+    if (!response.ok) throw new NotFoundException(`No PKGBUILD found for ${packageBase}`);
+
     try {
-      const response = await this.fetchAur(url);
-      if (!response.ok) return undefined;
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (!looksTextual(bytes) || bytes.length > MAX_FILE_BYTES) return { binary: true };
-      const content = new TextDecoder().decode(bytes);
-      this.pino.debug({ url, byteCount: bytes.length }, 'Fetched repo file for scanning');
-      return { content };
+      return readTarGz(new Uint8Array(await response.arrayBuffer()), MAX_SNAPSHOT_BYTES);
     } catch (err) {
-      this.pino.debug({ err, path }, 'Skipping repo file');
+      this.pino.warn({ err, packageBase }, 'AUR snapshot unreadable');
       return undefined;
     }
-  }
-
-  /** Walks the cgit tree listing, recursing into subdirectories up to a small depth. */
-  private async listRepoPaths(packageBase: string, maxDepth = REPO_TREE_MAX_DEPTH): Promise<string[]> {
-    const paths: string[] = [];
-    const seen = new Set<string>();
-    const queue: { depth: number; path: string }[] = [{ depth: 0, path: '' }];
-
-    while (queue.length > 0) {
-      const next = queue.shift();
-      if (!next) break;
-      const { depth, path } = next;
-      let response: Response;
-      const encodedPath = path.split('/').map(encodeURIComponent).join('/');
-
-      try {
-        response = await this.fetchAur(`${AUR_CGIT_TREE_URL}/${encodedPath}?h=${encodeURIComponent(packageBase)}`);
-      } catch (err) {
-        this.pino.debug({ err, path }, 'Repo tree listing unavailable');
-        continue;
-      }
-      if (!response.ok) continue;
-
-      const html = await response.text();
-      for (const entry of extractTreeEntries(html)) {
-        if (seen.has(entry.path)) continue;
-        seen.add(entry.path);
-        if (paths.length + queue.length >= MAX_SCANNED_FILES) return paths;
-        if (entry.isDirectory && depth + 1 < maxDepth) {
-          queue.push({ depth: depth + 1, path: `${entry.path}/` });
-        } else if (!entry.isDirectory) {
-          paths.push(entry.path);
-        }
-      }
-    }
-    return paths;
   }
 
   private async fetchAur(url: string): Promise<Response> {
@@ -581,7 +548,9 @@ export class AurScanService {
     return findings.filter((finding) => {
       const key = `${finding.ruleId}:${finding.file}`;
       if (seen.has(key)) return false;
+
       seen.add(key);
+
       return true;
     });
   }
@@ -602,41 +571,31 @@ function unixSecondsToMs(seconds: number): number {
   return seconds * SECONDS_TO_MS;
 }
 
-const TEXT_SNIFF_BYTES = 8192;
-const CONTROL_BYTE_RATIO_LIMIT = 0.1;
-/** cgit tree links look like href="/cgit/aur.git/tree/<path>?h=<base>" (directories end in "/"). */
-const CGIT_TREE_HREF_PREFIX = '/cgit/aur.git/tree/';
-
-interface TreeEntry {
-  path: string;
-  isDirectory: boolean;
+async function timed<T>(phaseMs: Record<string, number>, phase: string, run: () => Promise<T>): Promise<T> {
+  const startedAt = Date.now();
+  try {
+    return await run();
+  } finally {
+    phaseMs[phase] = Date.now() - startedAt;
+  }
 }
 
-function looksTextual(bytes: Uint8Array): boolean {
-  const sample = bytes.subarray(0, TEXT_SNIFF_BYTES);
-  let controlBytes = 0;
-  for (const byte of sample) {
-    if (byte === 0) return false;
-    if (byte < 7 || (byte > 13 && byte < 32)) {
-      controlBytes++;
-    }
-  }
-  return sample.length === 0 || controlBytes / sample.length < CONTROL_BYTE_RATIO_LIMIT;
-}
+function packageFilesFromSnapshot(packageBase: string, entries: TarEntry[]): PackageFiles {
+  const root = `${packageBase}/`;
+  const files = entries
+    .filter((entry) => entry.path.startsWith(root))
+    .map((entry) => ({ name: entry.path.slice(root.length), file: toRepoFile(entry.bytes) }));
+  const pkgbuild = files.find(({ name }) => name === 'PKGBUILD')?.file;
+  if (!pkgbuild || !('content' in pkgbuild)) throw new NotFoundException(`No PKGBUILD found for ${packageBase}`);
 
-function extractTreeEntries(html: string): TreeEntry[] {
-  const entries: TreeEntry[] = [];
-  const seen = new Set<string>();
-  // cgit renders attributes in single quotes; directories end with a slash.
-  const pattern = new RegExp(`${CGIT_TREE_HREF_PREFIX}([^'"?]*/?)\\?h=[^'"]*['"]`, 'g');
-  for (const match of html.matchAll(pattern)) {
-    const rawPath = decodeURIComponent(match[1] ?? '');
-    if (rawPath === '' || rawPath === '/' || seen.has(rawPath)) continue;
-    seen.add(rawPath);
-    const isDirectory = rawPath.endsWith('/');
-    entries.push({ path: isDirectory ? rawPath.slice(0, -1) : rawPath, isDirectory });
-  }
-  return entries;
+  const selected = files.slice(0, MAX_REPO_FILES);
+  return {
+    pkgbuild: pkgbuild.content,
+    ...splitTextFiles(
+      selected.map(({ name }) => name),
+      selected.map(({ file }) => file),
+    ),
+  };
 }
 
 function packageMetaOf(info: AurRpcPackage): AurPackageMeta {
@@ -653,8 +612,10 @@ const CUTOFF_MS = Date.parse('2026-06-03T00:00:00.000Z');
 
 function isBeforeCutoff(firstSubmitted: string | undefined): boolean {
   if (!firstSubmitted) return false;
+
   const ts = Date.parse(firstSubmitted);
   if (Number.isNaN(ts) || ts === 0) return false;
+
   return ts < CUTOFF_MS;
 }
 
