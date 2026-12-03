@@ -1,4 +1,4 @@
-import { addedLines, isCommentLine, isInScope } from './diff-utils';
+import { isCommentLine, isInScope, scannableLines } from './diff-utils';
 import { type Rule } from './rule';
 
 const RM_RECURSIVE = /\brm\s[^;&|]*?(?:-[a-z]*r[a-z]*\b|--recursive\b)/i;
@@ -25,15 +25,18 @@ export const DESTRUCTIVE_RULES: Rule[] = [
     countsTowardMalwareScan: false,
     check(change) {
       if (!isInScope(change, ['code'])) return null;
+
       const installScript = isInScope(change, ['install']);
-      for (const line of addedLines(change)) {
+      for (const line of scannableLines(change)) {
         if (isCommentLine(line.text)) continue;
+
         const destructive =
           DISK_WIPE.test(line.text) ||
           (RM_RECURSIVE.test(line.text) &&
             (installScript || (RM_FORCED.test(line.text) && SENSITIVE_TARGET.test(line.text))));
         if (destructive) return { line: line.line, match: line.text.trim() };
       }
+
       return null;
     },
   },

@@ -1,3 +1,13 @@
+import { type MergeRequestDiffSchema } from '@gitbeaker/core';
+import { posix } from 'node:path';
+import {
+  extractScalarVars,
+  FUNCTION_BODY_END,
+  FUNCTION_DEFINITION,
+  stripInlineComment,
+  substituteVars,
+  unquote,
+} from '../pkgbuild';
 import {
   addedLines,
   DATA_BINARY_EXTENSIONS,
@@ -8,10 +18,80 @@ import {
   removedLineTexts,
   SYSTEMD_UNIT_PATTERN,
 } from './diff-utils';
-import { regexRule, type Rule } from './rule';
+import { type GroupRuleHit, regexRule, type Rule } from './rule';
 
 /** Rules that reason about old-vs-new context, which full-file scans cannot provide. */
 const MR_DIFF_ONLY = ['mr-diff'] as const;
+/** Rules that need every file of the package, which MR diffs do not contain. */
+const FULL_FILE_ONLY = ['full-file'] as const;
+
+const PKGBUILD_FILE = 'PKGBUILD';
+const SRCINFO_FILE = '.SRCINFO';
+const INSTALL_ASSIGNMENT = /^\s*install\s*=\s*(\S.*)$/;
+const PACKAGE_FUNCTION = /^package_([A-Za-z0-9_.+@-]+)\s*\(/;
+
+/**
+ * Reports `install=` values that name a file the package does not contain.
+ * The check needs proof that the file list is complete: a package without its
+ * .SRCINFO in the scan (failed tree listing) is skipped.
+ */
+function missingInstallScriptHits(changes: MergeRequestDiffSchema[]): GroupRuleHit[] {
+  const live = changes.filter((change) => !change.deleted_file);
+  const hits: GroupRuleHit[] = [];
+  for (const pkgChange of live.filter((change) => posix.basename(change.new_path) === PKGBUILD_FILE)) {
+    const directory = posix.dirname(pkgChange.new_path);
+    const present = new Set(
+      live
+        .filter((change) => posix.dirname(change.new_path) === directory)
+        .map((change) => posix.basename(change.new_path)),
+    );
+    if (!present.has(SRCINFO_FILE)) continue;
+
+    hits.push(...unresolvedInstallLines(pkgChange, present));
+  }
+
+  return hits;
+}
+
+function unresolvedInstallLines(pkgChange: MergeRequestDiffSchema, present: ReadonlySet<string>): GroupRuleHit[] {
+  const lines = addedLines(pkgChange);
+  const vars = extractScalarVars(lines.map((line) => line.text).join('\n'));
+  const hits: GroupRuleHit[] = [];
+  let packageName: string | null = null;
+  for (const line of lines) {
+    const text = stripInlineComment(line.text);
+    if (FUNCTION_DEFINITION.test(text) || FUNCTION_BODY_END.test(text)) {
+      packageName = text.match(PACKAGE_FUNCTION)?.[1] ?? null;
+      continue;
+    }
+
+    const scriptName = installScriptName(text, vars, packageName);
+    if (scriptName === null || present.has(posix.basename(scriptName))) continue;
+
+    hits.push({
+      file: pkgChange.new_path,
+      line: line.line,
+      match: line.text.trim(),
+      note: `Install script "${scriptName}" is not part of the package`,
+    });
+  }
+
+  return hits;
+}
+
+/**
+ * The resolved file name of an `install=` assignment, or null when the line is
+ * no assignment or the value cannot be resolved. Inside `package_<name>()`,
+ * `$pkgname` is that split package name.
+ */
+function installScriptName(text: string, vars: ReadonlyMap<string, string>, packageName: string | null): string | null {
+  const value = text.match(INSTALL_ASSIGNMENT)?.[1];
+  if (value === undefined) return null;
+
+  const scope = packageName === null ? vars : new Map([...vars, ['pkgname', packageName]]);
+  const scriptName = substituteVars(unquote(value.trim()), scope);
+  return scriptName === '' ? null : scriptName;
+}
 
 const RESTART_ALWAYS_PATTERN = /Restart\s*=\s*always/;
 const RESTART_DELAY_PATTERN = /RestartSec\s*=\s*(?:[3-9]\d|\d{3,})/;
@@ -57,12 +137,23 @@ export const PERSISTENCE_RULES: Rule[] = [
        */
       if (removedLineTexts(change).length > 0) return null;
       if (!addedLines(change)[0]) return null;
+
       return {
         line: 1,
         match: change.new_path,
         note: change.new_file ? 'New install scriptlet' : 'Install scriptlet present',
       };
     },
+  },
+  {
+    id: 'CAUR-INSTALL-MISSING',
+    name: 'Install script missing',
+    severity: 'warning',
+    description:
+      'The PKGBUILD names an install script with install= that the package does not contain. pacman runs whatever file ends up under that name as root.',
+    runsOn: FULL_FILE_ONLY,
+    check: () => null,
+    checkGroup: missingInstallScriptHits,
   },
   {
     id: 'CAUR-INSTALL-CHANGED',
@@ -73,6 +164,7 @@ export const PERSISTENCE_RULES: Rule[] = [
       'Modifies an existing .install or .hook file. These scriptlets run as root on user machines. Examine each line.',
     check(change) {
       if (change.new_file || change.deleted_file || !INSTALL_SCRIPT_PATTERN.test(change.new_path)) return null;
+
       const firstAdded = addedLines(change)[0];
       return firstAdded ? { line: firstAdded.line, match: change.new_path } : null;
     },
@@ -86,8 +178,10 @@ export const PERSISTENCE_RULES: Rule[] = [
       'Adds a binary blob to the repository. Binaries cannot be reviewed as text and can hide arbitrary payloads. Build packages from source, or download sources with source=() and checksums. Committed archives and images are reported as a warning.',
     check(change) {
       if (change.deleted_file) return null;
+
       const binary = hasBinaryContent(change) || (change.new_file && hasBinaryExtension(change.new_path));
       if (!binary) return null;
+
       /**
        * Unknown or executable binary content stays critical; data blobs like committed
        * patch archives are merely unreviewable and drop to a warning.
@@ -107,6 +201,7 @@ export const PERSISTENCE_RULES: Rule[] = [
       if (change.new_file && SYSTEMD_UNIT_PATTERN.test(change.new_path)) {
         return { line: 1, match: change.new_path, note: 'New systemd unit' };
       }
+
       return null;
     },
   },
@@ -151,6 +246,7 @@ export const PERSISTENCE_RULES: Rule[] = [
       'Ships a systemd timer unit file. Timers grant recurring execution on user machines; check what the paired service runs.',
     check(change) {
       if (!SYSTEMD_UNIT_PATTERN.test(change.new_path)) return null;
+
       const hit = addedLines(change).find((line) => TIMER_KEYWORD_PATTERN.test(line.text));
       return hit ? { line: hit.line, match: hit.text.trim() } : null;
     },
@@ -194,6 +290,7 @@ export const PERSISTENCE_RULES: Rule[] = [
     check(change) {
       const lines = addedLines(change);
       if (!lines.some((line) => RESTART_ALWAYS_PATTERN.test(line.text))) return null;
+
       const delayLine = lines.find((line) => RESTART_DELAY_PATTERN.test(line.text));
       return delayLine ? { line: delayLine.line, match: delayLine.text.trim() } : null;
     },

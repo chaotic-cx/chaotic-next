@@ -1,4 +1,4 @@
-import { addedLines, isInScope } from './diff-utils';
+import { isInScope, scannableLines } from './diff-utils';
 import { regexRule, type Rule } from './rule';
 
 /** Length at which a base64-looking run of characters is considered a payload blob. */
@@ -78,7 +78,8 @@ export const OBFUSCATION_RULES: Rule[] = [
     description: `Contains an inline base64 blob of at least ${BASE64_BLOB_LENGTH} characters, typically an embedded binary payload.`,
     check(change) {
       if (!isInScope(change, ['code'])) return null;
-      const hit = addedLines(change).find((line) => {
+
+      const hit = scannableLines(change).find((line) => {
         const blob = line.text.match(BASE64_BLOB);
         return blob !== null && !HEX_ONLY.test(blob[0]);
       });

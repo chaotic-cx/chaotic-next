@@ -159,4 +159,52 @@ describe('persistence rules', () => {
     );
     expect(ruleById(PERSISTENCE_RULES, 'PERSIST-005').check(change)).toBeNull();
   });
+
+  describe('CAUR-INSTALL-MISSING', () => {
+    const rule = ruleById(PERSISTENCE_RULES, 'CAUR-INSTALL-MISSING');
+
+    function scan(pkgbuild: string[], otherFiles: string[]) {
+      const files = [
+        makeChange(addedOnlyDiff(pkgbuild), { new_path: 'foo/PKGBUILD', new_file: true }),
+        ...otherFiles.map((file) => makeChange(addedOnlyDiff(['x']), { new_path: `foo/${file}`, new_file: true })),
+      ];
+      return rule.checkGroup?.(files) ?? [];
+    }
+
+    it.each([
+      ['a literal name', ['pkgname=foo', 'install=evil.install'], 'evil.install'],
+      ['spaces around the equals sign', ['pkgname=foo', 'install = evil.install'], 'evil.install'],
+      ['a variable', ['pkgname=foo', 'install="$pkgname.install"'], 'foo.install'],
+      [
+        'a split package function',
+        ['pkgname=(foo foo-extra)', 'package_foo-extra() {', '  install=${pkgname}.install', '}'],
+        'foo-extra.install',
+      ],
+    ])('reports %s that names a missing file', (label, pkgbuild, scriptName) => {
+      expect(scan(pkgbuild, ['.SRCINFO'])).toEqual([
+        expect.objectContaining({ file: 'foo/PKGBUILD', note: expect.stringContaining(`"${scriptName}"`) }),
+      ]);
+    });
+
+    it('ignores install scripts that are present', () => {
+      expect(scan(['pkgname=foo', 'install="$pkgname.install"'], ['.SRCINFO', 'foo.install'])).toEqual([]);
+    });
+
+    it('skips packages whose .SRCINFO is missing from the scan', () => {
+      expect(scan(['pkgname=foo', 'install=evil.install'], [])).toEqual([]);
+    });
+
+    it('ignores values that cannot be resolved and install commands', () => {
+      expect(
+        scan(
+          ['install=$_unknown.install', 'package() {', '  install -Dm755 foo "$pkgdir/usr/bin/foo"', '}'],
+          ['.SRCINFO'],
+        ),
+      ).toEqual([]);
+    });
+
+    it('only runs on full-file scans', () => {
+      expect(rule.runsOn).toEqual(['full-file']);
+    });
+  });
 });

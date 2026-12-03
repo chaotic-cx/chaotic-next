@@ -1,6 +1,6 @@
 import { type DiffScanSeverity } from '@chaotic-next/shared-lib';
 import { type MergeRequestDiffSchema } from '@gitbeaker/core';
-import { addedLines, deobfuscateLine, isCommentLine, isInScope, type RuleScope } from './diff-utils';
+import { deobfuscateLine, isCommentLine, isInScope, type RuleScope, scannableLines } from './diff-utils';
 import { ruleDataStore } from './rule-data-store';
 
 const RULE_DATA_TIMEOUT_MS = 15_000;
@@ -55,12 +55,14 @@ export function remoteDataLoader<T>(source: RuleDataLoader<T>, refetch = false):
         signal: AbortSignal.timeout(RULE_DATA_TIMEOUT_MS),
       });
       if (!response.ok) throw new Error(`Rule data download failed (${response.status}) for ${source.url}`);
+
       const raw = await response.text();
       if (source.cacheKey !== undefined) {
         void ruleDataStore()
           ?.save(source.cacheKey, raw)
           .catch(() => undefined);
       }
+
       return { data: source.transform(raw), fromNetwork: true };
     } catch (err) {
       const raw =
@@ -70,6 +72,7 @@ export function remoteDataLoader<T>(source: RuleDataLoader<T>, refetch = false):
               .catch(() => null)
           : null;
       if (raw === null || raw === undefined) throw err;
+
       return { data: source.transform(raw), fromNetwork: false, stale: true };
     }
   };
@@ -157,8 +160,10 @@ export function regexRule<T>(options: RegexRuleOptions<T>): Rule<T> {
     countsTowardMalwareScan: options.countsTowardMalwareScan,
     check(change) {
       if (!isInScope(change, options.scopes ?? ['any'])) return null;
-      for (const line of addedLines(change)) {
+
+      for (const line of scannableLines(change, { keepHeader: options.scanComments })) {
         if (!options.scanComments && isCommentLine(line.text)) continue;
+
         const rawMatch = line.text.match(pattern);
         const rawHit =
           rawMatch !== null && !(options.skipQuoted && isInsideQuotedString(line.text, rawMatch.index ?? 0));
@@ -168,18 +173,20 @@ export function regexRule<T>(options: RegexRuleOptions<T>): Rule<T> {
           return { line: line.line, match: line.text.trim(), ...options.classify?.(line.text) };
         }
       }
+
       return null;
     },
   };
-
   if (options.data) {
     const { url, transform, buildPattern, refetch, cacheKey } = options.data;
     const loadData = remoteDataLoader({ url, transform, cacheKey }, refetch);
     rule.load = async () => {
       const { data, downloaded } = await loadData();
       pattern = buildPattern(data);
+
       return { data, downloaded };
     };
+
     if (refetch) {
       rule.refetch = true;
     }
@@ -234,25 +241,29 @@ export function listRule(options: ListRuleOptions): Rule<string[]> {
     countsTowardMalwareScan: options.countsTowardMalwareScan,
     check(change) {
       if (!isInScope(change, options.scopes ?? ['any'])) return null;
-      for (const line of addedLines(change)) {
+
+      for (const line of scannableLines(change, { keepHeader: options.scanComments })) {
         if (!options.scanComments && isCommentLine(line.text)) continue;
+
         const rawHit = matchesAny(line.text, patterns, options.skipQuoted);
         const deobfuscatedHit =
           !rawHit && !options.rawOnly && matchesAny(deobfuscateLine(line.text), patterns, options.skipQuoted);
         if (rawHit || deobfuscatedHit) return { line: line.line, match: line.text.trim() };
       }
+
       return null;
     },
   };
-
   if (options.data) {
     const { url, transform, refetch, cacheKey } = options.data;
     const loadData = remoteDataLoader({ url, transform, cacheKey }, refetch);
     rule.load = async () => {
       const { data: loaded, downloaded } = await loadData();
       patterns = compilePatterns([...options.list, ...loaded]);
+
       return { data: loaded, downloaded };
     };
+
     if (refetch) {
       rule.refetch = true;
     }
@@ -266,6 +277,7 @@ function compilePatterns(entries: string[]): RegExp[] {
   for (let i = 0; i < entries.length; i += LIST_RULE_CHUNK_SIZE) {
     patterns.push(new RegExp(entries.slice(i, i + LIST_RULE_CHUNK_SIZE).join('|'), 'i'));
   }
+
   return patterns;
 }
 
@@ -274,6 +286,7 @@ function matchesAny(text: string, patterns: RegExp[], skipQuoted: boolean | unde
     const match = text.match(pattern);
     if (match !== null && !(skipQuoted && isInsideQuotedString(text, match.index ?? 0))) return true;
   }
+
   return false;
 }
 

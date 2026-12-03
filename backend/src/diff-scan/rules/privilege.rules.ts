@@ -1,4 +1,4 @@
-import { addedLines, isCommentLine, isInScope } from './diff-utils';
+import { isCommentLine, isInScope, scannableLines } from './diff-utils';
 import { regexRule, type Rule } from './rule';
 
 /** Octal special-bit prefix that carries setgid but no setuid. */
@@ -24,11 +24,14 @@ export const PRIVILEGE_RULES: Rule[] = [
       const pattern = /(?<![-\w=\\/.(])\b(?:sudo|doas|pkexec)\b(?=\s)/;
       const skipArray = /^\s*(?:depends|makedepends|optdepends|checkdepends)\s*=/;
       if (!isInScope(change, ['pkgbuild', 'install'])) return null;
-      for (const line of addedLines(change)) {
+
+      for (const line of scannableLines(change)) {
         if (isCommentLine(line.text)) continue;
         if (skipArray.test(line.text)) continue;
+
         const m = line.text.match(pattern);
         if (!m) continue;
+
         // Skip quoted strings like optdepends description or echo messages.
         const idx = m.index ?? 0;
         const before = line.text.slice(0, idx);
@@ -39,8 +42,10 @@ export const PRIVILEGE_RULES: Rule[] = [
         if (/\bsudo\b.*\bmake\b.*(?:DESTDIR|PREFIX)/.test(line.text)) continue;
         // `Run sudo pacman -R ...` in echo message is documentation, skip.
         if (/^\s*Run sudo\b/.test(line.text.trim())) continue;
+
         return { line: line.line, match: line.text.trim() };
       }
+
       return null;
     },
   },
@@ -53,14 +58,17 @@ export const PRIVILEGE_RULES: Rule[] = [
       const pattern = /\/etc\/sudoers|\/etc\/sudoers\.d\/|NOPASSWD/;
       const skipDirCreate = /install\s+.*-d\b.*\/etc\/sudoers\.d/;
       if (!isInScope(change, ['code'])) return null;
-      for (const line of addedLines(change)) {
+
+      for (const line of scannableLines(change)) {
         if (isCommentLine(line.text)) continue;
         if (!pattern.test(line.text)) continue;
         if (skipDirCreate.test(line.text)) continue;
         // Skip `install -d -m 0750` for sudoers.d directory creation (legitimate for packages needing sudoers).
         if (/install\s+-d/.test(line.text) && /\/etc\/sudoers\.d/.test(line.text)) continue;
+
         return { line: line.line, match: line.text.trim() };
       }
+
       return null;
     },
   },
@@ -73,11 +81,14 @@ export const PRIVILEGE_RULES: Rule[] = [
     check(change) {
       const pattern = /\bchmod\b[^#\n]*\b(?:u\+s|g\+s|[246][0-7]{3})\b|\binstall\b[^#\n]*-[A-Za-z]*m\s*[246][0-7]{3}\b/;
       if (!isInScope(change, ['code'])) return null;
-      for (const line of addedLines(change)) {
+
+      for (const line of scannableLines(change)) {
         if (isCommentLine(line.text)) continue;
+
         const match = line.text.match(pattern);
         if (!match) continue;
         if (isInsideQuoted(line.text, match.index ?? 0)) continue;
+
         const octalMode = line.text.match(/([246][0-7]{3})/);
         const leadingDigit = octalMode?.[1]?.[0];
         const setuid = leadingDigit ? leadingDigit !== SETGID_ONLY_PREFIX : /\bu\+s\b/.test(line.text);
@@ -85,8 +96,10 @@ export const PRIVILEGE_RULES: Rule[] = [
         if (UPSTREAM_SETUID_HELPERS.test(line.text)) continue;
         // 6444 for icons has no execute bits: not a setuid binary, skip.
         if (octalMode && (Number.parseInt(octalMode[1], 8) & 0o111) === 0) continue;
+
         return { line: line.line, match: line.text.trim() };
       }
+
       return null;
     },
   },

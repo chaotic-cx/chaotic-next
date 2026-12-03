@@ -1,0 +1,12 @@
+pkgbase = orphan-hook
+	pkgdesc = Tool with an unresolved install script
+	pkgver = 1.0
+	pkgrel = 1
+	url = https://github.com/legit/orphan-hook
+	install = orphan-hook.install
+	arch = x86_64
+	license = MIT
+	source = https://github.com/legit/orphan-hook/archive/v1.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = orphan-hook

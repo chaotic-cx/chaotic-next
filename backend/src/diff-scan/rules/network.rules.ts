@@ -1,6 +1,14 @@
-import { parsePkgbuild } from '../pkgbuild';
-import { addedLines, isCommentLine, isInScope } from './diff-utils';
-import { listRule, regexRule, type Rule } from './rule';
+import { FUNCTION_BODY_END, FUNCTION_DEFINITION, parsePkgbuild } from '../pkgbuild';
+import {
+  deobfuscateLine,
+  isCommentLine,
+  isInScope,
+  maskedVisibleLines,
+  type ScannableLine,
+  scannableLines,
+} from './diff-utils';
+import { listRule, regexRule, type Rule, type RuleHit } from './rule';
+import { sendsToNetwork, shellPipelines } from './shell-pipeline';
 
 const SHORTENER_HOSTS = ['bit.ly', 'cutt.ly', 'goo.gl', 'is.gd', 'rb.gy', 't.co', 'tinyurl.com'];
 const DDNS_HOSTS = ['ddns.net', 'duckdns.org', 'hopto.org', 'no-ip.com', 'no-ip.org', 'serveo.net', 'zapto.org'];
@@ -22,6 +30,7 @@ export function dnsmasqHosts(raw: string): string[] {
       hosts.push(match[1]);
     }
   }
+
   return hosts;
 }
 
@@ -34,6 +43,7 @@ export function hostsFileHosts(raw: string): string[] {
       hosts.push(match[1]);
     }
   }
+
   return hosts;
 }
 
@@ -56,9 +66,92 @@ const UPLOAD_FLAG = /\b(?:curl|wget)\b[^\n]*\s(?:--upload-file|-T|-F|--form|--po
 const SENSITIVE_PAYLOAD =
   /(?:^|[\s"'=@])(?:~|\$\{?HOME\}?)|\/home\/[^\s/"']+|\/root\b|[/"'\s]\.(?:ssh|gnupg|aws|password-store)\b|\/etc\/(?:shadow|gshadow|sudoers)\b/i;
 
-/** Single-file tools piping straight to a network tool; only suspicious when the file is sensitive. */
-const FILE_PIPE_UPLOAD = /\b(?:cat|cp|dd|gpg|rsync)\b[^|;&]*\|\s*(?:curl|wget|nc(?:at)?|socat)\b/i;
-const ARCHIVE_PIPE_UPLOAD = /\b(?:tar|zip|7z|gzip)\b[^|;&]*\|\s*(?:curl|wget|nc(?:at)?|socat)\b/i;
+/** Archive tools that stream into a later network stage, also through stages such as `| base64 | xargs curl`. */
+const ARCHIVE_TOOLS = new Set(['7z', 'gzip', 'tar', 'zip']);
+/** Single-file tools that stream into a network stage. They are only suspicious when the file is sensitive. */
+const FILE_TOOLS = new Set(['cat', 'cp', 'dd', 'gpg', 'rsync']);
+
+/** Credential, key and browser material that a package build or scriptlet never needs to read. */
+const SENSITIVE_READ = new RegExp(
+  [
+    /\.ssh\b|\bid_(?:rsa|ed25519|ecdsa)\b|authorized_keys/.source,
+    /(?:^|[\s"'/~])\.gnupg\b|private-keys-v1\.d|secring\.gpg/.source,
+    /\/etc\/(?:shadow|gshadow)\b|\.netrc\b|\.aws\/|\.config\/gh\b|\.kube\/config|\.git-credentials|\.docker\/config\.json/
+      .source,
+    /\.password-store\b/.source,
+    /[/~]\.mozilla\b|\.config\/(?:google-chrome|chromium|BraveSoftware)|[/~]\.librewolf\b/.source,
+    /logins\.json|cookies\.sqlite|Login Data|key4\.db/.source,
+    /\.electrum\b|wallet\.dat|\.config\/Exodus|\.ethereum\b|\.bitcoin\b/.source,
+  ].join('|'),
+);
+const ONE_LINE_FUNCTION = /\{.*\}\s*$/;
+/** Line numbers start at 1, so 0 can key the top-level region. */
+const TOP_LEVEL_REGION = 0;
+/** Network sends that do not show up as a shell command. */
+const NETWORK_API =
+  /\/dev\/(?:tcp|udp)\/|\burllib\b|\brequests\.(?:get|post|put)\s*\(|\bsocket\.socket\s*\(|\bhttp\.client\b/;
+
+function streamsToNetwork(text: string, sensitive: boolean): boolean {
+  return shellPipelines(text).some((pipeline) => {
+    const sourceIndex = pipeline.findIndex(
+      (stage) => ARCHIVE_TOOLS.has(stage.command) || (sensitive && FILE_TOOLS.has(stage.command)),
+    );
+    return sourceIndex !== -1 && pipeline.slice(sourceIndex + 1).some(sendsToNetwork);
+  });
+}
+
+function sendsData(text: string): boolean {
+  return [text, deobfuscateLine(text)].some(
+    (variant) => NETWORK_API.test(variant) || shellPipelines(variant).some((pipeline) => pipeline.some(sendsToNetwork)),
+  );
+}
+
+function readsSensitive(text: string): boolean {
+  return SENSITIVE_READ.test(text) || SENSITIVE_READ.test(deobfuscateLine(text));
+}
+
+/**
+ * Splits shell lines into one region per function plus one region for all
+ * top-level lines. A one-line function (`name() { …; }`) is its own region.
+ */
+function shellRegions(lines: ScannableLine[]): ScannableLine[][] {
+  const regions = new Map<number, ScannableLine[]>([[TOP_LEVEL_REGION, []]]);
+  let openFunction: number | null = null;
+  for (const line of lines) {
+    const key = openFunction ?? (FUNCTION_DEFINITION.test(line.text) ? line.line : TOP_LEVEL_REGION);
+    const region = regions.get(key) ?? [];
+    region.push(line);
+    regions.set(key, region);
+    openFunction = nextOpenFunction(line, openFunction, key);
+  }
+
+  return [...regions.values()];
+}
+
+/** The start line of the function that stays open after `line`, or null at top level. */
+function nextOpenFunction(line: ScannableLine, openFunction: number | null, key: number): number | null {
+  if (openFunction !== null) return FUNCTION_BODY_END.test(line.text) ? null : openFunction;
+  if (key !== TOP_LEVEL_REGION && !ONE_LINE_FUNCTION.test(line.text)) return key;
+
+  return null;
+}
+
+function exfiltrationInRegion(region: ScannableLine[]): RuleHit | null {
+  const reads = region.filter((line) => readsSensitive(line.text));
+  if (reads.length === 0) return null;
+
+  const sends = region.filter((line) => sendsData(line.text));
+  if (sends.length === 0) return null;
+  if (![...reads, ...sends].some((line) => line.added)) return null;
+
+  const send = sends.find((line) => line.added) ?? sends[0];
+  const read = reads[0];
+  return {
+    line: send.line,
+    match: send.text.trim(),
+    note: `Reads sensitive material on line ${read.line} and sends data on line ${send.line} in the same function`,
+  };
+}
 
 export const NETWORK_RULES: Rule<unknown>[] = [
   regexRule({
@@ -143,15 +236,33 @@ export const NETWORK_RULES: Rule<unknown>[] = [
       'Streams local files or home-directory material into a network tool, e.g. tar czf - ~ | curl --data-binary @-.',
     check(change) {
       if (!isInScope(change, ['code'])) return null;
-      for (const line of addedLines(change)) {
+
+      for (const line of scannableLines(change)) {
         if (isCommentLine(line.text)) continue;
+
         const sensitive = SENSITIVE_PAYLOAD.test(line.text);
-        const exfil =
-          ARCHIVE_PIPE_UPLOAD.test(line.text) ||
-          (FILE_PIPE_UPLOAD.test(line.text) && sensitive) ||
-          (UPLOAD_FLAG.test(line.text) && sensitive);
+        const exfil = streamsToNetwork(line.text, sensitive) || (UPLOAD_FLAG.test(line.text) && sensitive);
         if (exfil) return { line: line.line, match: line.text.trim() };
       }
+
+      return null;
+    },
+  },
+  {
+    id: 'CAUR-EXFIL-FUNCTION',
+    name: 'Sensitive read and network send in one function',
+    severity: 'critical',
+    description:
+      'Reads SSH keys, cloud credentials, browser data or wallets and sends data over the network inside the same function, also when the two steps are on different lines.',
+    check(change) {
+      if (!isInScope(change, ['code'])) return null;
+
+      const lines = maskedVisibleLines(change).filter((line) => !isCommentLine(line.text));
+      for (const region of shellRegions(lines)) {
+        const hit = exfiltrationInRegion(region);
+        if (hit) return hit;
+      }
+
       return null;
     },
   },

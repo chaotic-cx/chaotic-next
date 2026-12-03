@@ -52,8 +52,10 @@ export function deobfuscateLine(text: string): string {
   for (let pass = 0; pass < MAX_SPLICE_PASSES; pass++) {
     const next = result.replace(/(\w)['"]+(\w)/g, '$1$2');
     if (next === result) break;
+
     result = next;
   }
+
   return result;
 }
 
@@ -63,11 +65,13 @@ const PRINTABLE_TEXT = /^[\t\n\r\x20-\x7e]+$/;
 function decodeBase64Run(blob: string): string | null {
   if (blob.length % 4 !== 0 && !blob.endsWith('=')) return null;
   if (/^[0-9a-f]+={0,2}$/i.test(blob)) return null;
+
   try {
     const decoded = Buffer.from(blob, 'base64').toString('latin1');
     if (decoded.length < MIN_DECODED_PAYLOAD || decoded.length > MAX_DECODED_PAYLOAD || !PRINTABLE_TEXT.test(decoded)) {
       return null;
     }
+
     return decoded;
   } catch {
     return null;
@@ -104,7 +108,6 @@ function walkHunks(diff: string): WalkedLine[] {
   const result: WalkedLine[] = [];
   let inHunk = false;
   let newLineNumber = 0;
-
   for (const raw of diff.split('\n')) {
     const hunk = raw.match(HUNK_HEADER);
     if (hunk) {
@@ -126,6 +129,7 @@ function walkHunks(diff: string): WalkedLine[] {
       newLineNumber++;
     }
   }
+
   return result;
 }
 
@@ -147,6 +151,103 @@ export function visibleFileLines(change: Pick<MergeRequestDiffSchema, 'diff'>): 
       .filter((line) => line.kind !== 'removed')
       .map((line): [number, string] => [line.newLineNumber, line.text]),
   );
+}
+
+export interface ScannableLine extends AddedLine {
+  added: boolean;
+}
+
+export interface MaskOptions {
+  /** Keeps the leading comment block, for rules that inspect comments on purpose. */
+  keepHeader?: boolean;
+}
+
+const CHECKSUM_ARRAY_START = /^\s*(?:md5|sha1|sha224|sha256|sha384|sha512|b2|ck)sums(?:_[A-Za-z0-9_]+)?\+?=\s*\(/;
+/** Hash literals and SKIP markers, quoted or bare. Anything else in a checksum array, such as a command substitution, stays visible. */
+const CHECKSUM_VALUE = /(['"]?)(?:[0-9a-fA-F]{8,}|SKIP)\1/g;
+
+/**
+ * The visible lines of the new file (added and context) as content rules
+ * should read them. Checksum values and the leading comment block are data
+ * that bash never executes, so they are blanked. Line numbers match the file.
+ */
+export function maskedVisibleLines(
+  change: Pick<MergeRequestDiffSchema, 'diff'>,
+  options: MaskOptions = {},
+): ScannableLine[] {
+  const lines = walkHunks(change.diff).filter((line) => line.kind !== 'removed');
+  const checksumMasked = maskChecksumValues(lines);
+  return options.keepHeader ? checksumMasked : maskHeaderComments(checksumMasked);
+}
+
+/** The added lines with checksum values and the leading comment block blanked. */
+export function scannableLines(change: Pick<MergeRequestDiffSchema, 'diff'>, options: MaskOptions = {}): AddedLine[] {
+  return maskedVisibleLines(change, options)
+    .filter((line) => line.added)
+    .map((line) => ({ line: line.line, text: line.text }));
+}
+
+function maskChecksumValues(lines: WalkedLine[]): ScannableLine[] {
+  let depth = 0;
+  let previousLine = 0;
+  return lines.map((walked) => {
+    const contiguous = walked.newLineNumber === previousLine + 1;
+    previousLine = walked.newLineNumber;
+    if (!contiguous) {
+      depth = 0;
+    }
+
+    let text = walked.text;
+    const opensArray = depth === 0 && CHECKSUM_ARRAY_START.test(text);
+    if (opensArray || depth > 0) {
+      const prefixEnd = opensArray ? text.indexOf('(') + 1 : 0;
+      const prefix = text.slice(0, prefixEnd);
+      const body = text.slice(prefixEnd);
+      const openDepth = opensArray ? 1 : depth;
+      depth = openDepth + parenthesisBalance(body);
+      text = prefix + body.replace(CHECKSUM_VALUE, "''");
+    }
+
+    return { line: walked.newLineNumber, text, added: walked.kind === 'added' };
+  });
+}
+
+/** Net count of opening minus closing parentheses outside quotes. */
+function parenthesisBalance(text: string): number {
+  let balance = 0;
+  let quote: string | null = null;
+  for (const char of text) {
+    if (quote !== null) {
+      if (char === quote) {
+        quote = null;
+      }
+
+      continue;
+    }
+    if (char === '"' || char === "'") quote = char;
+    else if (char === '(') balance++;
+    else if (char === ')') balance--;
+  }
+
+  return balance;
+}
+
+/** Blanks comment and empty lines from line 1 up to the first other line. Hunks that start later keep everything. */
+function maskHeaderComments(lines: ScannableLine[]): ScannableLine[] {
+  let inHeader = lines[0]?.line === 1;
+  let previousLine = 0;
+  return lines.map((scanned) => {
+    if (!inHeader) return scanned;
+
+    const contiguous = scanned.line === previousLine + 1;
+    previousLine = scanned.line;
+    if (!contiguous || !(isCommentLine(scanned.text) || scanned.text.trim() === '')) {
+      inHeader = false;
+      return scanned;
+    }
+
+    return { ...scanned, text: '' };
+  });
 }
 
 /** Removed line contents (without the leading "-"), for old-side comparisons. */
@@ -222,17 +323,21 @@ export function maskEchoHeredocs(diff: string): string {
     .split('\n')
     .map((raw) => {
       if (!raw.startsWith('+') || raw.startsWith('+++')) return raw;
+
       const content = raw.slice(1);
       if (terminator !== null) {
         if (content.trim() === terminator) terminator = null;
         else return '+';
+
         return raw;
       }
+
       const opener = content.match(ECHO_HEREDOC_START);
       if (opener) {
         terminator = opener[1];
         return raw;
       }
+
       return raw;
     })
     .join('\n');

