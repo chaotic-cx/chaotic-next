@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Package, Repo } from '../../builder/builder.entity';
 import type { EntityLookupService } from '../../builder/entity-lookup.service';
 import { BumpType, type RepoUpdateRunParams, TriggerType } from '../../interfaces/repo-manager';
-import { ArchlinuxPackage, PackageBump } from '../repo-manager.entity';
+import { ArchlinuxPackage, PackageBump, PackageElfAnalysis } from '../repo-manager.entity';
 import type { RepoReader, RepoWriter } from '../repo-rw';
 import { BumpService } from './bump.service';
 
@@ -17,6 +17,7 @@ function buildService(manager: Record<string, unknown>, repoWriter: Partial<Repo
   const lookup = {
     getOrCreatePackage: vi.fn(async () => ({ version: '1.0', pkgrel: 1 })),
   } as unknown as EntityLookupService;
+
   return new BumpService(packagesRepository, repoWriter as RepoWriter, lookup, pinoStub);
 }
 
@@ -35,9 +36,17 @@ function bumpRow(pkgId: number, timestamp: Date): PackageBump {
   return { id: pkgId * 100, trigger: 10, timestamp, pkg: { id: pkgId } } as PackageBump;
 }
 
+function scanRow(pkgId: number, scannedAt: Date): PackageElfAnalysis {
+  return Object.assign(new PackageElfAnalysis(), { id: pkgId * 1000, pkgId, scannedAt });
+}
+
+function findRows(bumps: PackageBump[], scans: PackageElfAnalysis[] = []): ReturnType<typeof vi.fn> {
+  return vi.fn(async (target: unknown) => (target === PackageElfAnalysis ? scans : bumps));
+}
+
 describe('BumpService.dropAlreadyBumpedForArch', () => {
   it('drops a rebuild already bumped for the same change of the same Arch package', async () => {
-    const find = vi.fn(async () => [bumpRow(1, new Date('2026-10-01T11:00:00Z'))]);
+    const find = findRows([bumpRow(1, new Date('2026-10-01T11:00:00Z'))]);
     const service = buildService({ find });
 
     const result = await service.dropAlreadyBumpedForArch([entry(1), entry(2)]);
@@ -46,7 +55,7 @@ describe('BumpService.dropAlreadyBumpedForArch', () => {
   });
 
   it('drops a rebuild when the earlier bump of the same change blamed another Arch package', async () => {
-    const find = vi.fn(async () => [bumpRow(1, new Date('2026-10-01T11:00:00Z'))]);
+    const find = findRows([bumpRow(1, new Date('2026-10-01T11:00:00Z'))]);
     const service = buildService({ find });
 
     const result = await service.dropAlreadyBumpedForArch([entry(1, TriggerType.ARCH, 11)]);
@@ -55,7 +64,25 @@ describe('BumpService.dropAlreadyBumpedForArch', () => {
   });
 
   it('keeps a rebuild when the earlier bump belongs to an older change', async () => {
-    const find = vi.fn(async () => [bumpRow(1, new Date('2026-09-01T00:00:00Z'))]);
+    const find = findRows([bumpRow(1, new Date('2026-09-01T00:00:00Z'))]);
+    const service = buildService({ find });
+
+    const result = await service.dropAlreadyBumpedForArch([entry(1)]);
+
+    expect(result).toHaveLength(1);
+  });
+
+  it('drops a new package without bumps that was built after the Arch change', async () => {
+    const find = findRows([], [scanRow(1, new Date('2026-10-20T08:00:00Z'))]);
+    const service = buildService({ find });
+
+    const result = await service.dropAlreadyBumpedForArch([entry(1), entry(2)]);
+
+    expect(result.map((param) => param.pkg.id)).toEqual([2]);
+  });
+
+  it('keeps a rebuild when the latest build predates the Arch change', async () => {
+    const find = findRows([], [scanRow(1, new Date('2026-09-15T00:00:00Z'))]);
     const service = buildService({ find });
 
     const result = await service.dropAlreadyBumpedForArch([entry(1)]);
@@ -80,6 +107,7 @@ describe('BumpService.bumpAndPush', () => {
     const manager = {
       transaction: vi.fn(async (work: (m: unknown) => Promise<void>) => work({ save: saveRow })),
     };
+
     return { manager, saveRow };
   }
 

@@ -8,8 +8,9 @@ import {
   TriggerType,
 } from '../../interfaces/repo-manager';
 import { isSourceCompiledPackage } from '../pkgbuild-classifier';
-import { ArchlinuxPackage, PackageBump } from '../repo-manager.entity';
+import { ArchlinuxPackage, PackageBump, PackageElfAnalysis } from '../repo-manager.entity';
 import { type BumpCommitAction, REPO_WRITER, type RepoReader, type RepoWriter } from '../repo-rw';
+import { CHAOTIC_PKG_TYPE } from '../signal';
 import { applyPackageBump, parseCiConfig } from './bump-config';
 import { Inject, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -31,6 +32,18 @@ function archChangeTime(entry: RepoUpdateRunParams): Date | null {
   if (entry.triggerFrom !== TriggerType.ARCH || !(entry.archPkg instanceof ArchlinuxPackage)) return null;
 
   return entry.archPkg.lastUpdated;
+}
+
+interface PackageEvent {
+  pkgId: number;
+  at: Date;
+}
+
+function happenedAfterChange(entry: RepoUpdateRunParams, events: PackageEvent[]): boolean {
+  const changedAt = archChangeTime(entry);
+  if (changedAt === null) return false;
+
+  return events.some((event) => event.pkgId === entry.pkg.id && event.at >= changedAt);
 }
 
 function isPrebuiltBinary(entry: RepoUpdateRunParams): boolean {
@@ -68,24 +81,45 @@ export class BumpService {
     return prepared.map(({ entry }) => entry);
   }
 
+  /**
+   * A package built after the Arch change already links against the new release.
+   * A new package has no bump, so its scan time shows that it was built after the change.
+   */
   async dropAlreadyBumpedForArch(needsRebuild: RepoUpdateRunParams[]): Promise<RepoUpdateRunParams[]> {
     const archTriggered = needsRebuild.filter((entry) => archChangeTime(entry) !== null);
     if (archTriggered.length === 0) return needsRebuild;
 
     const changeTimes = archTriggered.map((entry) => archChangeTime(entry)?.getTime() ?? Number.POSITIVE_INFINITY);
     const earliestChange = new Date(Math.min(...changeTimes));
-    const earlierBumps = await this.packagesRepository.manager.find(PackageBump, {
-      where: {
-        pkg: { id: In(archTriggered.map((entry) => entry.pkg.id)) },
-        timestamp: MoreThanOrEqual(earliestChange),
-      },
+    const pkgIds = archTriggered.map((entry) => entry.pkg.id);
+    const [earlierBumps, laterScans] = await Promise.all([
+      this.findBumpsSince(pkgIds, earliestChange),
+      this.findChaoticScansSince(pkgIds, earliestChange),
+    ]);
+    const notYetBumped = needsRebuild.filter((entry) => !happenedAfterChange(entry, earlierBumps));
+    this.logSkipped(needsRebuild, notYetBumped, 'Skipped packages with a bump after the Arch change');
+
+    const notYetBuilt = notYetBumped.filter((entry) => !happenedAfterChange(entry, laterScans));
+    this.logSkipped(notYetBumped, notYetBuilt, 'Skipped packages built after the Arch change');
+
+    return notYetBuilt;
+  }
+
+  private async findBumpsSince(pkgIds: number[], since: Date): Promise<PackageEvent[]> {
+    const bumps = await this.packagesRepository.manager.find(PackageBump, {
+      where: { pkg: { id: In(pkgIds) }, timestamp: MoreThanOrEqual(since) },
       relations: { pkg: true },
       select: { id: true, timestamp: true, pkg: { id: true } },
     });
-    const notYetBumped = needsRebuild.filter((entry) => !this.wasBumpedAfterChange(entry, earlierBumps));
-    this.logSkipped(needsRebuild, notYetBumped, 'Skipped packages with a bump after the Arch change');
+    return bumps.map((bump) => ({ pkgId: bump.pkg.id, at: bump.timestamp }));
+  }
 
-    return notYetBumped;
+  private async findChaoticScansSince(pkgIds: number[], since: Date): Promise<PackageEvent[]> {
+    const scans = await this.packagesRepository.manager.find(PackageElfAnalysis, {
+      where: { pkgType: CHAOTIC_PKG_TYPE, pkgId: In(pkgIds), scannedAt: MoreThanOrEqual(since) },
+      select: { id: true, pkgId: true, scannedAt: true },
+    });
+    return scans.map((scan) => ({ pkgId: scan.pkgId, at: scan.scannedAt }));
   }
 
   private logSkipped(before: RepoUpdateRunParams[], after: RepoUpdateRunParams[], message: string): void {
@@ -93,13 +127,6 @@ export class BumpService {
     if (skipped.length === 0) return;
 
     this.pino.info({ count: skipped.length, pkgnames: skipped }, message);
-  }
-
-  private wasBumpedAfterChange(entry: RepoUpdateRunParams, earlierBumps: PackageBump[]): boolean {
-    const changedAt = archChangeTime(entry);
-    if (changedAt === null) return false;
-
-    return earlierBumps.some((bump) => bump.pkg.id === entry.pkg.id && bump.timestamp >= changedAt);
   }
 
   private async prepareBumps(needsRebuild: RepoUpdateRunParams[], reader: RepoReader): Promise<PreparedBump[]> {
