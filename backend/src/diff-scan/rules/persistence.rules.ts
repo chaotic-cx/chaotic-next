@@ -6,7 +6,6 @@ import {
   FUNCTION_DEFINITION,
   stripInlineComment,
   substituteVars,
-  unquote,
 } from '../pkgbuild';
 import {
   addedLines,
@@ -28,6 +27,8 @@ const FULL_FILE_ONLY = ['full-file'] as const;
 const PKGBUILD_FILE = 'PKGBUILD';
 const SRCINFO_FILE = '.SRCINFO';
 const INSTALL_ASSIGNMENT = /^\s*install\s*=\s*(\S.*)$/;
+/** Bash joins adjacent quoted and unquoted parts into one word, as in `"$pkgname".install`. */
+const SHELL_QUOTES = /["']/g;
 const PACKAGE_FUNCTION = /^package_([A-Za-z0-9_.+@-]+)\s*\(/;
 
 /**
@@ -89,7 +90,7 @@ function installScriptName(text: string, vars: ReadonlyMap<string, string>, pack
   if (value === undefined) return null;
 
   const scope = packageName === null ? vars : new Map([...vars, ['pkgname', packageName]]);
-  const scriptName = substituteVars(unquote(value.trim()), scope);
+  const scriptName = substituteVars(value.trim().replace(SHELL_QUOTES, ''), scope);
   return scriptName === '' ? null : scriptName;
 }
 

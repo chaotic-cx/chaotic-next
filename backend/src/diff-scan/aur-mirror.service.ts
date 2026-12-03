@@ -9,8 +9,8 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 import { sleep } from '../utils/functions';
 import {
+  capScanPaths,
   MAX_REPO_FILE_BYTES,
-  MAX_REPO_FILES,
   type RepoFile,
   type RepoFiles,
   splitTextFiles,
@@ -114,7 +114,7 @@ export class AurMirrorService implements OnModuleInit {
       return undefined;
     }
 
-    const selected = paths.slice(0, MAX_REPO_FILES);
+    const selected = capScanPaths(paths);
     return splitTextFiles(selected, await Promise.all(selected.map((path) => this.readBlob(packageBase, path))));
   }
 

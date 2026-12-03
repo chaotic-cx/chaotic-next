@@ -28,7 +28,7 @@ import { AurResponseCache } from './aur-response-cache';
 import { DiffScanService } from './diff-scan.service';
 import { extractIndicators, type ScanIndicator } from './indicators';
 import { parsePkgbuild } from './pkgbuild';
-import { MAX_REPO_FILES, type RepoFiles, splitTextFiles, toRepoFile } from './repo-files';
+import { capScanPaths, type RepoFiles, splitTextFiles, toRepoFile } from './repo-files';
 import { maskEchoHeredocs } from './rules/diff-utils';
 import { readTarGz, type TarEntry } from './tar-archive';
 import { VirustotalService } from './virustotal.service';
@@ -588,7 +588,8 @@ function packageFilesFromSnapshot(packageBase: string, entries: TarEntry[]): Pac
   const pkgbuild = files.find(({ name }) => name === 'PKGBUILD')?.file;
   if (!pkgbuild || !('content' in pkgbuild)) throw new NotFoundException(`No PKGBUILD found for ${packageBase}`);
 
-  const selected = files.slice(0, MAX_REPO_FILES);
+  const kept = new Set(capScanPaths(files.map(({ name }) => name)));
+  const selected = files.filter(({ name }) => kept.has(name));
   return {
     pkgbuild: pkgbuild.content,
     ...splitTextFiles(

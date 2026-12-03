@@ -1,3 +1,6 @@
+import { INSTALL_SCRIPT_PATTERN } from './rules/diff-utils';
+import { isSrcinfoFile } from './srcinfo-dependency';
+
 export const MAX_REPO_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_REPO_FILES = 10;
 
@@ -22,6 +25,18 @@ function looksTextual(bytes: Uint8Array): boolean {
   }
 
   return sample.length === 0 || controlBytes / sample.length < CONTROL_BYTE_RATIO_LIMIT;
+}
+
+function isCapExempt(path: string): boolean {
+  return isSrcinfoFile(path) || INSTALL_SCRIPT_PATTERN.test(path);
+}
+
+/**
+ * Caps the paths to scan at MAX_REPO_FILES. .SRCINFO and install scriptlets never count toward the cap.
+ */
+export function capScanPaths(paths: string[]): string[] {
+  const kept = new Set(paths.filter((path) => !isCapExempt(path)).slice(0, MAX_REPO_FILES));
+  return paths.filter((path) => isCapExempt(path) || kept.has(path));
 }
 
 export function toRepoFile(bytes: Uint8Array): RepoFile {

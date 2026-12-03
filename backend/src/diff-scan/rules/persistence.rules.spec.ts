@@ -186,8 +186,12 @@ describe('persistence rules', () => {
       ]);
     });
 
-    it('ignores install scripts that are present', () => {
-      expect(scan(['pkgname=foo', 'install="$pkgname.install"'], ['.SRCINFO', 'foo.install'])).toEqual([]);
+    it.each([
+      { form: 'a fully quoted value', assignment: 'install="$pkgname.install"' },
+      { form: 'a quoted variable with a literal suffix', assignment: 'install="$pkgname".install' },
+      { form: 'mixed quotes', assignment: `install="\${pkgname}"'.install'` },
+    ])('ignores install scripts that are present, written as $form', ({ assignment }) => {
+      expect(scan(['pkgname=foo', assignment], ['.SRCINFO', 'foo.install'])).toEqual([]);
     });
 
     it('skips packages whose .SRCINFO is missing from the scan', () => {
