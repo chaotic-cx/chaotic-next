@@ -51,6 +51,7 @@ const MERGE_STATUS_SETTLE_TIMEOUT_MS = CACHE_TTL_MS;
 const MERGE_STATUS_SETTLE_POLL_MS = 3_000;
 const MAX_MERGEABILITY_RECHECKS = 3;
 const BLOCKING_MERGE_LABELS = ['hold'] as const;
+const MISSING_DIFFS_RETRY_DELAYS_MS = [30_000, 60_000, 120_000, 240_000] as const;
 
 function isRecheckingMergeability(mr: Pick<MergeRequestSchema, 'detailed_merge_status'>): boolean {
   return mr.detailed_merge_status === 'checking' || mr.detailed_merge_status === 'unchecked';
@@ -130,6 +131,7 @@ function mrStateKey(mr: MergeRequestWithDiffs): string {
     mr.detailed_merge_status,
     mr.sha,
     mr.labels,
+    mr.diffs.length,
     mr.flagReason,
     mr.scanFindings,
     mr.vtReports,
@@ -176,6 +178,8 @@ export class GitlabMergeRequestService implements OnModuleInit, OnApplicationShu
   private readonly vtNotedMrIids = new Set<number>();
   private readonly pendingNotificationIids = new Set<number>();
   private readonly deferredMergeFailures = new Map<number, number>();
+  private readonly missingDiffsAttempts = new Map<number, number>();
+  private missingDiffsRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly mrDataCache = new Map<number, CachedMrData>();
   private readonly maintainerCheckedAt = new Map<number, string>();
@@ -201,6 +205,10 @@ export class GitlabMergeRequestService implements OnModuleInit, OnApplicationShu
   }
 
   async onApplicationShutdown(signal?: string): Promise<void> {
+    if (this.missingDiffsRetryTimer) {
+      clearTimeout(this.missingDiffsRetryTimer);
+    }
+
     this.pino.info({ signal: signal ?? 'unknown' }, 'Application shutdown signal received, saving MR cache to disk');
     await this.saveDiskCache().catch((err) =>
       this.pino.error({ err }, 'Could not persist MR cache to disk on shutdown'),
@@ -433,7 +441,11 @@ export class GitlabMergeRequestService implements OnModuleInit, OnApplicationShu
           'mr-diff',
           this.aurScanService.packageDependencies.bind(this.aurScanService),
         );
-        this.mrDataCache.set(mr.iid, { updatedAt: mr.updated_at, diffs, scanFindings });
+        // GitLab computes diffs of fresh MRs asynchronously, and a failed fetch also yields none: retry on the next fetch.
+        if (diffs.length > 0) {
+          this.mrDataCache.set(mr.iid, { updatedAt: mr.updated_at, diffs, scanFindings });
+        }
+
         const ruleIds = [...new Set(scanFindings.map((finding) => finding.ruleId))];
         this.pino.debug(
           { mrIid: mr.iid, changedFileCount: diffs.length, findingCount: scanFindings.length, ruleIds },
@@ -447,10 +459,45 @@ export class GitlabMergeRequestService implements OnModuleInit, OnApplicationShu
 
     this.lastKnownMrs = data;
     await this.cacheManager.set(this.CACHE_KEY_MRS, data, CACHE_MRS_TTL);
+    this.scheduleMissingDiffsRetry(data);
 
     void this.enrichPackageInfo(data).catch((err) => this.pino.error({ err }, 'Package info enrichment failed'));
 
     return data;
+  }
+
+  /**
+   * GitLab returns no diffs until it has computed them, and the MR webhook fires before that.
+   * Refetch with backoff until each MR has diffs or runs out of attempts.
+   */
+  private scheduleMissingDiffsRetry(mrs: MergeRequestWithDiffs[]): void {
+    const missingIids = new Set(mrs.filter((mr) => mr.diffs.length === 0).map((mr) => mr.iid));
+    for (const iid of this.missingDiffsAttempts.keys()) {
+      if (!missingIids.has(iid)) {
+        this.missingDiffsAttempts.delete(iid);
+      }
+    }
+
+    if (this.missingDiffsRetryTimer) return;
+
+    const retryable = [...missingIids].filter(
+      (iid) => (this.missingDiffsAttempts.get(iid) ?? 0) < MISSING_DIFFS_RETRY_DELAYS_MS.length,
+    );
+    if (retryable.length === 0) return;
+
+    const attempt = Math.min(...retryable.map((iid) => this.missingDiffsAttempts.get(iid) ?? 0));
+    for (const iid of retryable) {
+      this.missingDiffsAttempts.set(iid, (this.missingDiffsAttempts.get(iid) ?? 0) + 1);
+    }
+
+    const delayMs = MISSING_DIFFS_RETRY_DELAYS_MS[attempt] as number;
+    this.pino.info({ mrIids: retryable, delayMs }, 'Some MRs have no diffs yet, fetching them again later');
+    this.missingDiffsRetryTimer = setTimeout(() => {
+      this.missingDiffsRetryTimer = null;
+      void this.handleMergeRequestWebhook().catch((err: unknown) =>
+        this.pino.error({ err }, 'Refetching MRs without diffs failed'),
+      );
+    }, delayMs);
   }
 
   private async refreshOpenMergeRequests(): Promise<void> {

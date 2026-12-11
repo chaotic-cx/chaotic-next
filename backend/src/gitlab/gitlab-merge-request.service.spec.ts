@@ -388,6 +388,45 @@ describe('GitlabMergeRequestService.getOpenMergeRequests', () => {
     expect(cacheSet).toHaveBeenCalledTimes(2);
   });
 
+  it('fetches the diffs again when an earlier fetch of the same revision came back empty', async () => {
+    const { service, apiService } = createService();
+    const all = vi.fn().mockResolvedValue([mrSchema(1)]);
+    const allDiffs = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([diffEntry]);
+    (apiService as unknown as { api: unknown }).api = { MergeRequests: { all, allDiffs } };
+
+    const first = await service.getOpenMergeRequests(true);
+    const second = await service.getOpenMergeRequests(true);
+
+    expect(first[0]?.diffs).toEqual([]);
+    expect(second[0]?.diffs).toEqual([diffEntry]);
+    expect(allDiffs).toHaveBeenCalledTimes(2);
+  });
+
+  it('refetches an MR without diffs after a delay and pushes the diffs to open pages', async () => {
+    vi.useFakeTimers();
+    try {
+      const { service, apiService, sseNext } = createService();
+      const all = vi.fn().mockResolvedValue([mrSchema(1)]);
+      const allDiffs = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([diffEntry]);
+      (apiService as unknown as { api: unknown }).api = { MergeRequests: { all, allDiffs } };
+
+      await service.getOpenMergeRequests(true);
+      expect(allDiffs).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(30_000);
+
+      expect(allDiffs).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(sseNext).toHaveBeenCalled());
+      const pushed = sseNext.mock.calls.at(-1)?.[0] as { data: { mr: MergeRequestWithDiffs[] } };
+      expect(pushed.data.mr[0]?.diffs).toEqual([diffEntry]);
+
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(allDiffs).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('carries VirusTotal reports and maintainer info over to a rebuilt snapshot', async () => {
     const { service, apiService, cacheSet } = createService();
     const all = vi.fn().mockResolvedValue([mrSchema(1)]);
