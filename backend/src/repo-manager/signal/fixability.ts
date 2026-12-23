@@ -15,6 +15,8 @@ const FIXABILITY = brokenFixabilitySchema.enum;
  */
 const FOREIGN_SONAME_REGEXES: readonly RegExp[] = [/^libc\.so\.(?!6$)\d+$/, /^libkstat\.so(\.|$)/];
 
+const WX_SONAME_REGEX = /^(libwx_\w+)-\d+\.\d+\.so/;
+
 export interface FixabilityContext {
   /** Stems of all provided sonames, see sonameStems. */
   sonameStems: ReadonlySet<string>;
@@ -27,10 +29,13 @@ export interface FixabilityContext {
  * A soname without its version: `libjsoncpp.so.27` becomes `libjsoncpp.so`.
  * A Haskell soname keeps its version and hash in the name, so
  * `libHSsyb-0.7.4-6GzGX-ghc9.6.7.so` becomes `libHSsyb`.
+ * wxWidgets does the same: `libwx_baseu-3.4.so.0` becomes `libwx_baseu`.
  */
 function successorStem(soname: string): string {
   const haskell = haskellPackageName(soname);
-  return haskell ? `${HASKELL_SONAME_PREFIX}${haskell}` : sonameVersionPrefix(soname);
+  if (haskell) return `${HASKELL_SONAME_PREFIX}${haskell}`;
+
+  return WX_SONAME_REGEX.exec(soname)?.[1] ?? sonameVersionPrefix(soname);
 }
 
 /**
@@ -53,6 +58,8 @@ export function sonameStems(providedSonames: Iterable<string>): Set<string> {
  */
 export function hasSuccessor(dep: BrokenDependency, stems: ReadonlySet<string>): boolean {
   if (dep.kind !== 'soname' || !dep.soname) return true;
+
+  if (isForeignSoname(dep)) return false;
 
   return stems.has(successorStem(dep.soname));
 }

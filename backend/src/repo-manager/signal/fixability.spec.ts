@@ -30,6 +30,17 @@ describe('hasSuccessor', () => {
     expect(hasSuccessor(soname('libHSaeson-2.2.3-Ab12C-ghc9.6.7.so'), haskellStems)).toBe(false);
   });
 
+  it('finds the same wxWidgets library of another release', () => {
+    const wxStems = sonameStems(['libwx_gtk3u_core-3.4.so.0']);
+
+    expect(hasSuccessor(soname('libwx_gtk3u_core-3.2.so.0'), wxStems)).toBe(true);
+    expect(hasSuccessor(soname('libwx_gtk3u_media-3.2.so.0'), wxStems)).toBe(false);
+  });
+
+  it('finds no successor for the libc of another operating system', () => {
+    expect(hasSuccessor(soname('libc.so.8'), sonameStems(['libc.so.6']))).toBe(false);
+  });
+
   it('finds no successor for an unversioned soname that nobody ships', () => {
     expect(hasSuccessor(soname('libImageProcessor.so'), stems)).toBe(false);
   });
