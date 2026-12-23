@@ -59,14 +59,8 @@ function createDetector(seed: {
   const bumps = seed.bumps ?? [];
   Object.assign(packages, {
     manager: {
-      find: vi.fn(async (entity: unknown, options: { where: { pkg: { id: number }; timestamp: { _value: Date } } }) =>
-        bumps.filter((bump) => bump.pkgId === options.where.pkg.id && bump.timestamp >= options.where.timestamp._value),
-      ),
-      findOne: vi.fn(
-        async (entity: unknown, options: { where: { pkg: { id: number } } }) =>
-          bumps
-            .filter((bump) => bump.pkgId === options.where.pkg.id)
-            .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())[0] ?? null,
+      find: vi.fn(async (entity: unknown, options: { where: { pkg: { id: number } } }) =>
+        bumps.filter((bump) => bump.pkgId === options.where.pkg.id),
       ),
     },
   });
@@ -195,10 +189,15 @@ describe('TriggerDetector.detectArchTriggers', () => {
       expect((await createDetector(seed).detectArchTriggers(REPO_ID, [])).size).toBe(0);
     });
 
-    it('gets no rebuild when a late scan of a release built after a bump shows the same reasons', async () => {
-      const seed = missedBreakSeed([{ pkgId: 14, timestamp: new Date('2026-08-31T00:00:00Z'), details: reasons }]);
+    it.each([
+      { rebuilds: 1, detected: 1 },
+      { rebuilds: 2, detected: 0 },
+    ])('gets $detected more after $rebuilds rebuilds that left it broken as built', async ({ rebuilds, detected }) => {
+      const bump = { pkgId: 14, timestamp: new Date('2026-08-31T00:00:00Z'), details: reasons };
+      const seed = missedBreakSeed(Array.from({ length: rebuilds }, () => bump));
+      seed.analyses[0].brokenSince = seed.analyses[0].scannedAt;
 
-      expect((await createDetector(seed).detectArchTriggers(REPO_ID, [])).size).toBe(0);
+      expect((await createDetector(seed).detectArchTriggers(REPO_ID, [])).size).toBe(detected);
     });
 
     it('gets a rebuild when the last bump had other reasons', async () => {

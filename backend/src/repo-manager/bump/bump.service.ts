@@ -29,6 +29,8 @@ interface PreparedBump {
 }
 
 function archChangeTime(entry: RepoUpdateRunParams): Date | null {
+  if (entry.isMissedBreak) return null;
+
   if (entry.triggerFrom !== TriggerType.ARCH || !(entry.archPkg instanceof ArchlinuxPackage)) return null;
 
   return entry.archPkg.lastUpdated;
@@ -84,6 +86,7 @@ export class BumpService {
   /**
    * A package built after the Arch change already links against the new release.
    * A new package has no bump, so its scan time shows that it was built after the change.
+   * Broken dependencies come from the current scan itself, so a late scan does not disprove them.
    */
   async dropAlreadyBumpedForArch(needsRebuild: RepoUpdateRunParams[]): Promise<RepoUpdateRunParams[]> {
     const archTriggered = needsRebuild.filter((entry) => archChangeTime(entry) !== null);
@@ -99,7 +102,9 @@ export class BumpService {
     const notYetBumped = needsRebuild.filter((entry) => !happenedAfterChange(entry, earlierBumps));
     this.logSkipped(needsRebuild, notYetBumped, 'Skipped packages with a bump after the Arch change');
 
-    const notYetBuilt = notYetBumped.filter((entry) => !happenedAfterChange(entry, laterScans));
+    const notYetBuilt = notYetBumped.filter(
+      (entry) => entry.bumpType === BumpType.BROKEN_DEPS || !happenedAfterChange(entry, laterScans),
+    );
     this.logSkipped(notYetBumped, notYetBuilt, 'Skipped packages built after the Arch change');
 
     return notYetBuilt;

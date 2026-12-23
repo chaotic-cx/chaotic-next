@@ -89,6 +89,7 @@ describe('Bump pipeline (e2e, real PostgreSQL)', () => {
       dataSource.getRepository(Package),
       pinoStub,
     );
+
     return new RepoManager(
       repoSettings,
       {} as HttpService,
@@ -412,5 +413,103 @@ describe('Bump pipeline (e2e, real PostgreSQL)', () => {
     expect(bump!.bumpType).toBe(BumpType.BROKEN_DEPS);
     expect(bump!.trigger).toBe(onnxId);
     expect(bump!.triggerFrom).toBe(TriggerType.ARCH);
+  });
+
+  describe('startRun after an Arch change', () => {
+    const CHANGED_AT = new Date('2026-12-22T11:00:00Z');
+    const BUMPED_AT = new Date('2026-12-22T11:06:00Z');
+    const SCANNED_AT = new Date('2026-12-22T11:10:00Z');
+    const BROKEN_LATER = new Date('2026-12-22T12:00:00Z');
+    const OLD_SONAME = 'libHSsyb-0.7.4-6GzGX-ghc9.6.7.so';
+    const NEW_SONAME = 'libHSsyb-0.7.4-COKSG-ghc9.6.7.so';
+    const REASON = `missing soname ${OLD_SONAME}`;
+    const PRIVATE_NODES = { 'libQt6Core.so.6': ['Qt_6_PRIVATE_API'] };
+
+    const haskellBreak = {
+      previous: { providedSonames: [OLD_SONAME] },
+      current: { providedSonames: [NEW_SONAME] },
+      consumer: { neededSonames: [OLD_SONAME] },
+    };
+
+    async function bumpedAfter(scenario: {
+      previous: object;
+      current: object;
+      consumer: object;
+      isPending: boolean;
+      brokenSince?: Date;
+      earlierBumps?: number;
+    }): Promise<string[]> {
+      const repo = await e2e.seedRepo({ name: 'chaotic-aur', gitlabProjectId: '42' });
+      const library = { pkgType: ARCH_PKG_TYPE, pkgname: 'library' };
+      await seedElfAnalyses(dataSource, [
+        { ...library, version: '1.0-1', ...scenario.previous },
+        { ...library, version: '1.0-2', ...scenario.current },
+        { pkgType: CHAOTIC_PKG_TYPE, pkgname: 'consumer', repo: repo.name, version: '2.0-1', ...scenario.consumer },
+      ]);
+
+      const archPackages = dataSource.getRepository(ArchlinuxPackage);
+      const release = { version: '1.0', pkgrel: 2, previousVersion: '1.0-1', lastUpdated: CHANGED_AT };
+      await archPackages.update({ pkgname: 'library' }, release);
+      const owner = await archPackages.findOneByOrFail({ pkgname: 'library' });
+
+      const packages = dataSource.getRepository(Package);
+      await packages.update({ pkgname: 'consumer' }, { version: '2.0', pkgrel: 1, isActive: true });
+      const consumer = await packages.findOneByOrFail({ pkgname: 'consumer' });
+      await dataSource.getRepository(PackageElfAnalysis).update(
+        { pkgType: CHAOTIC_PKG_TYPE, pkgId: consumer.id },
+        {
+          scannedAt: SCANNED_AT,
+          broken: scenario.brokenSince !== undefined,
+          brokenSince: scenario.brokenSince ?? null,
+          brokenReasons: scenario.brokenSince ? [REASON] : [],
+        },
+      );
+      const earlierBump = {
+        bumpType: BumpType.BROKEN_DEPS,
+        pkg: { id: consumer.id },
+        trigger: owner.id,
+        triggerFrom: TriggerType.ARCH,
+        details: [REASON],
+        timestamp: BUMPED_AT,
+      };
+      await dataSource
+        .getRepository(PackageBump)
+        .insert(Array.from({ length: scenario.earlierBumps ?? 0 }, () => ({ ...earlierBump })));
+
+      const repoManager = makeOrchestrator({
+        writer: { commitBumps: vi.fn().mockResolvedValue(undefined) },
+        reader: fakeReader({ 'consumer/.CI/config': '' }),
+        signalScanEnabled: true,
+      });
+      repoManager.changedArchPackages = scenario.isPending ? [owner] : [];
+      const { bumped } = await repoManager.startRun(repo);
+
+      return bumped.map(({ pkg }) => pkg.pkgname);
+    }
+
+    it('bumps a package that was scanned after the change and links the old soname', async () => {
+      expect(await bumpedAfter({ ...haskellBreak, isPending: true, brokenSince: SCANNED_AT })).toEqual(['consumer']);
+    });
+
+    it('bumps a missed break without a pending change', async () => {
+      expect(await bumpedAfter({ ...haskellBreak, isPending: false, brokenSince: BROKEN_LATER })).toEqual(['consumer']);
+    });
+
+    it('does not bump a private API user that was built after the change', async () => {
+      const qt = { providedSonames: ['libQt6Core.so.6'], providedVersionNodes: PRIVATE_NODES };
+      const consumer = { neededSonames: ['libQt6Core.so.6'], neededVersionNodes: PRIVATE_NODES };
+
+      expect(await bumpedAfter({ previous: qt, current: qt, consumer, isPending: true })).toEqual([]);
+    });
+
+    it.each([
+      { earlierBumps: 0, expected: [] },
+      { earlierBumps: 1, expected: ['consumer'] },
+      { earlierBumps: 2, expected: [] },
+    ])('retries a package broken as built once ($earlierBumps earlier bumps)', async ({ earlierBumps, expected }) => {
+      const scenario = { ...haskellBreak, isPending: false, brokenSince: SCANNED_AT, earlierBumps };
+
+      expect(await bumpedAfter(scenario)).toEqual(expected);
+    });
   });
 });

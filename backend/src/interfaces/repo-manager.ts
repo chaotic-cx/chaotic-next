@@ -40,6 +40,8 @@ export interface RepoUpdateRunParams {
   triggerFrom: TriggerType;
   gotBumped?: boolean;
   details?: string[];
+  // The detector already compared this break with the earlier bumps.
+  isMissedBreak?: boolean;
   /** Rewritten `.CI/config` content produced by bumpSinglePackage, forwarded to the writer. */
   bumpedConfigContent?: string;
 }

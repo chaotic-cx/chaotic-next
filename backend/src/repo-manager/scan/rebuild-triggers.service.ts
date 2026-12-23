@@ -30,6 +30,7 @@ export interface DetectedTrigger {
   triggerFrom: TriggerType;
   reason: string;
   details: string[];
+  isMissedBreak?: boolean;
 }
 
 // The detection runs in the compute worker. This service applies the `.CI/config` flags.
@@ -121,6 +122,7 @@ export class RebuildTriggerService {
     pkgbaseDir: string;
     settings: RepoSettings;
     triggerFrom: TriggerType;
+    isMissedBreak?: boolean;
   }): RepoUpdateRunParams | null {
     const details = summarizeDetails(params.details);
     if (params.settings.abiDryRun) {
@@ -139,6 +141,7 @@ export class RebuildTriggerService {
       bumpType: params.bumpType,
       triggerFrom: params.triggerFrom,
       details,
+      isMissedBreak: params.isMissedBreak,
     };
   }
 
@@ -168,6 +171,7 @@ export class RebuildTriggerService {
         triggerFrom: trigger.triggerFrom,
         reason: trigger.reason,
         details: trigger.details,
+        isMissedBreak: trigger.isMissedBreak,
       });
     }
 

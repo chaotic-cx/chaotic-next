@@ -8,7 +8,7 @@ import { buildAnalysis } from '../signal';
 import type { MockRepository } from '../test/mock-repository';
 import { createMockRepository } from '../test/mock-repository';
 import { DependencyClosure } from './dependency-closure';
-import { missedBreaksIn, summarizeDetails, TriggerDetector } from './trigger-detector';
+import { summarizeDetails, TriggerDetector } from './trigger-detector';
 
 /**
  * consumerSymbolBreaksFor is the pure plugin-ABI intersection: it must flag a
@@ -1231,22 +1231,5 @@ describe('brokenDepsForConsumer — private bundled copy of a system library (ju
 
   it('does not blame any provider when the consumer has no deps', () => {
     expect(brokenDeps(neededNodes, [])).toBeNull();
-  });
-});
-
-describe('missedBreaksIn', () => {
-  const scannedAt = new Date('2026-09-01T00:00:00Z');
-
-  it('keeps a package that broke after its scan', () => {
-    const brokenSince = new Date('2026-09-10T00:00:00Z');
-    const analyses = new Map([[1, makeConsumer({ broken: true, brokenSince, scannedAt })]]);
-
-    expect(missedBreaksIn(analyses)).toEqual(new Map([[1, brokenSince]]));
-  });
-
-  it('ignores a package that was broken as built', () => {
-    const analyses = new Map([[1, makeConsumer({ broken: true, brokenSince: scannedAt, scannedAt })]]);
-
-    expect(missedBreaksIn(analyses).size).toBe(0);
   });
 });

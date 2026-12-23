@@ -32,6 +32,10 @@ function entry(pkgId: number, triggerFrom = TriggerType.ARCH, archPkgId = 10): R
   };
 }
 
+function pluginEntry(pkgId: number): RepoUpdateRunParams {
+  return { ...entry(pkgId), bumpType: BumpType.PLUGIN };
+}
+
 function bumpRow(pkgId: number, timestamp: Date): PackageBump {
   return { id: pkgId * 100, trigger: 10, timestamp, pkg: { id: pkgId } } as PackageBump;
 }
@@ -72,22 +76,29 @@ describe('BumpService.dropAlreadyBumpedForArch', () => {
     expect(result).toHaveLength(1);
   });
 
-  it('drops a new package without bumps that was built after the Arch change', async () => {
-    const find = findRows([], [scanRow(1, new Date('2026-10-20T08:00:00Z'))]);
-    const service = buildService({ find });
+  it('drops a package built after the Arch change unless its dependencies are broken', async () => {
+    const builtAt = new Date('2026-10-20T08:00:00Z');
+    const service = buildService({ find: findRows([], [scanRow(1, builtAt), scanRow(3, builtAt)]) });
 
-    const result = await service.dropAlreadyBumpedForArch([entry(1), entry(2)]);
+    const result = await service.dropAlreadyBumpedForArch([pluginEntry(1), pluginEntry(2), entry(3)]);
 
-    expect(result.map((param) => param.pkg.id)).toEqual([2]);
+    expect(result.map((param) => param.pkg.id)).toEqual([2, 3]);
   });
 
   it('keeps a rebuild when the latest build predates the Arch change', async () => {
     const find = findRows([], [scanRow(1, new Date('2026-09-15T00:00:00Z'))]);
     const service = buildService({ find });
 
-    const result = await service.dropAlreadyBumpedForArch([entry(1)]);
+    const result = await service.dropAlreadyBumpedForArch([pluginEntry(1)]);
 
     expect(result).toHaveLength(1);
+  });
+
+  it('keeps a missed break that was already bumped and built after the Arch change', async () => {
+    const rebuiltAt = new Date('2026-10-01T11:00:00Z');
+    const service = buildService({ find: findRows([bumpRow(1, rebuiltAt)], [scanRow(1, rebuiltAt)]) });
+
+    expect(await service.dropAlreadyBumpedForArch([{ ...entry(1), isMissedBreak: true }])).toHaveLength(1);
   });
 
   it('does not query for chaotic-triggered rebuilds', async () => {

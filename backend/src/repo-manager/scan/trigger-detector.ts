@@ -1,5 +1,5 @@
 import { type RebuildCoverageReport } from '@chaotic-next/shared-lib';
-import { In, IsNull, MoreThanOrEqual, Not, Raw, type Repository } from 'typeorm';
+import { In, IsNull, Not, Raw, type Repository } from 'typeorm';
 import { type Package } from '../../builder/builder.entity';
 import {
   BumpType,
@@ -96,6 +96,9 @@ const ABI_BREAK_DETAILS_LIMIT = 1;
 // How many pkgIds one `IN (...)` analysis query may contain, to bound result-set size.
 const ANALYSIS_QUERY_BATCH_SIZE = 500;
 
+// The build mirror can lag behind Arch, so a break gets one retry.
+const MAX_REBUILDS_PER_BREAK = 2;
+
 // Each ABI check is pure CPU work.
 const YIELD_EVERY = 10;
 
@@ -151,6 +154,7 @@ interface DetectedTrigger {
   triggerFrom: TriggerType;
   reason: string;
   details: string[];
+  isMissedBreak?: boolean;
 }
 
 // `ownerId` is an ArchlinuxPackage id for an Arch trigger and a Package id for a Chaotic trigger.
@@ -160,6 +164,7 @@ export interface DetectedTriggerDto {
   ownerId: number;
   reason: string;
   details: string[];
+  isMissedBreak?: boolean;
 }
 
 function toDto(trigger: DetectedTrigger): DetectedTriggerDto {
@@ -169,11 +174,9 @@ function toDto(trigger: DetectedTrigger): DetectedTriggerDto {
     ownerId: trigger.archPkg.id,
     reason: trigger.reason,
     details: trigger.details,
+    isMissedBreak: trigger.isMissedBreak,
   };
 }
-
-// Package id -> start of a break that happened after the build.
-type MissedBreaks = Map<number, Date>;
 
 // Runs in the compute worker. Explicit `CI_REBUILD_TRIGGERS` are excluded: the pkgbuilds CI already rebuilds on those.
 export class TriggerDetector {
@@ -204,7 +207,6 @@ export class TriggerDetector {
     const consumerAnalyses = await this.loadLatestChaoticAnalyses(
       [...outputsByPkgbase.values()].flat().map((pkg) => pkg.id),
     );
-    const missedBreaks = missedBreaksIn(consumerAnalyses);
 
     const detected = new Map<string, DetectedTriggerDto>();
 
@@ -226,7 +228,7 @@ export class TriggerDetector {
       }
 
       if (!trigger) {
-        trigger = await this.missedBreakTriggerFor(pkgbaseDir, repoId, outputs, consumerAnalyses, missedBreaks);
+        trigger = await this.missedBreakTriggerFor(pkgbaseDir, repoId, outputs, consumerAnalyses);
       }
 
       if (trigger) {
@@ -892,19 +894,17 @@ export class TriggerDetector {
   }
 
   /**
-   * Catches a break that the other channels missed, for example after a failed run. A package that is broken as built is not rebuilt.
+   * Catches a break that the other channels missed, for example after a failed run.
    */
   private async missedBreakTriggerFor(
     pkgbaseDir: string,
     repoId: number,
     outputs: Package[],
     consumerAnalyses: Map<number, PackageElfAnalysis>,
-    missedBreaks: MissedBreaks,
   ): Promise<DetectedTrigger | null> {
     for (const output of outputs) {
-      const brokenSince = missedBreaks.get(output.id);
       const analysis = consumerAnalyses.get(output.id);
-      if (!brokenSince || !analysis) continue;
+      if (!analysis?.brokenSince) continue;
 
       // Bumps are recorded on the package named after the PKGBUILD directory.
       const pkgbasePkg = await this.packagesRepository.findOne({
@@ -912,7 +912,7 @@ export class TriggerDetector {
         select: { id: true },
       });
       const bumpedPkgId = pkgbasePkg ? pkgbasePkg.id : output.id;
-      if (await this.isCoveredByBump(bumpedPkgId, analysis, brokenSince)) continue;
+      if (!(await this.isUncoveredBreak(bumpedPkgId, analysis, analysis.brokenSince))) continue;
 
       const { deps, stems } = await this.currentBrokenDependencies(analysis);
       if (!deps.some((dep) => hasSuccessor(dep, stems))) {
@@ -932,6 +932,7 @@ export class TriggerDetector {
         triggerFrom: culprit.triggerFrom,
         reason: 'broken dependency without a rebuild',
         details: deps.map(formatBrokenDependency),
+        isMissedBreak: true,
       };
     }
 
@@ -996,17 +997,15 @@ export class TriggerDetector {
     active: Package[],
     analyses: Map<number, PackageElfAnalysis>,
   ): Promise<{ pkg: Package; analysis: PackageElfAnalysis; brokenSince: Date }[]> {
-    const missedBreaks = missedBreaksIn(analyses);
     const pkgbaseIds = new Map(active.map((pkg) => [`${pkg.repo.id}|${pkg.pkgname}`, pkg.id]));
     const uncovered: { pkg: Package; analysis: PackageElfAnalysis; brokenSince: Date }[] = [];
     for (const pkg of active) {
-      const brokenSince = missedBreaks.get(pkg.id);
       const analysis = analyses.get(pkg.id);
-      if (!brokenSince || !analysis || pkg.skipSignalScan) continue;
+      if (!analysis?.brokenSince || pkg.skipSignalScan) continue;
 
       const pkgbaseId = pkgbaseIds.get(`${pkg.repo.id}|${pkgbaseOf(pkg)}`) ?? pkg.id;
-      if (!(await this.isCoveredByBump(pkgbaseId, analysis, brokenSince))) {
-        uncovered.push({ pkg, analysis, brokenSince });
+      if (await this.isUncoveredBreak(pkgbaseId, analysis, analysis.brokenSince)) {
+        uncovered.push({ pkg, analysis, brokenSince: analysis.brokenSince });
       }
     }
 
@@ -1072,29 +1071,21 @@ export class TriggerDetector {
   }
 
   /**
-   * A late scan dates the break to the scan, so a bump for the same reasons before it counts too.
-   * The release of that scan was built after the bump, so one more rebuild does not fix the break.
+   * A package that was broken at its first scan counts only when an earlier rebuild was for the same break.
    */
-  private async isCoveredByBump(pkgId: number, analysis: PackageElfAnalysis, brokenSince: Date): Promise<boolean> {
-    if (await this.bumpedSince(pkgId, brokenSince)) return true;
-
-    const lastBump = await this.packagesRepository.manager.findOne(PackageBump, {
+  private async isUncoveredBreak(pkgId: number, analysis: PackageElfAnalysis, brokenSince: Date): Promise<boolean> {
+    const bumps = await this.packagesRepository.manager.find(PackageBump, {
       where: { pkg: { id: pkgId } },
       select: { id: true, details: true, timestamp: true },
-      order: { timestamp: 'DESC' },
     });
-    if (!lastBump || analysis.scannedAt < lastBump.timestamp) return false;
+    if (bumps.some((bump) => bump.timestamp >= brokenSince)) return false;
 
-    return sameReasons(lastBump.details ?? [], summarizeDetails(analysis.brokenReasons ?? []));
-  }
+    const reasons = new Set(analysis.brokenReasons);
+    const rebuilds = bumps.filter((bump) => bump.details?.some((detail) => reasons.has(detail))).length;
+    if (rebuilds >= MAX_REBUILDS_PER_BREAK) return false;
 
-  private async bumpedSince(pkgId: number, since: Date): Promise<boolean> {
-    const bumps = await this.packagesRepository.manager.find(PackageBump, {
-      where: { pkg: { id: pkgId }, timestamp: MoreThanOrEqual(since) },
-      select: { id: true },
-      take: 1,
-    });
-    return bumps.length > 0;
+    const brokeAfterBuild = brokenSince > analysis.scannedAt;
+    return brokeAfterBuild || rebuilds > 0;
   }
 
   private async currentBrokenDependencies(
@@ -1180,27 +1171,6 @@ export class TriggerDetector {
     const owner = await this.packagesRepository.findOne({ where: { id: provider.pkgId } });
     return owner ? { owner, triggerFrom: TriggerType.CHAOTIC } : null;
   }
-}
-
-function sameReasons(a: string[], b: string[]): boolean {
-  if (a.length === 0 || a.length !== b.length) return false;
-
-  const reasons = new Set(a);
-  return b.every((reason) => reasons.has(reason));
-}
-
-/**
- * A break that started after the scan happened after the build.
- */
-export function missedBreaksIn(latestAnalyses: Map<number, PackageElfAnalysis>): MissedBreaks {
-  const missed: MissedBreaks = new Map();
-  for (const [pkgId, analysis] of latestAnalyses) {
-    if (analysis.broken && analysis.brokenSince && analysis.brokenSince > analysis.scannedAt) {
-      missed.set(pkgId, analysis.brokenSince);
-    }
-  }
-
-  return missed;
 }
 
 function brokenDepsTrigger(
