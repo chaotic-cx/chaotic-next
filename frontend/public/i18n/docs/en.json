@@ -20,7 +20,7 @@
   "setup": {
     "importKey": {
       "title": "Import the primary key",
-      "text": "Retrieve and locally sign the <a href=\"https://keyserver.ubuntu.com/pks/lookup?search=3056513887B78AEB&amp;fingerprint=on&amp;op=index\" rel=\"noopener\" target=\"_blank\">primary key</a>. It lets pacman trust our keyring and mirror list."
+      "text": "Retrieve and locally sign the <a href=\"https://keyserver.ubuntu.com/pks/lookup?search=EF925EA60F33D0CB85C44AD13056513887B78AEB&amp;fingerprint=on&amp;op=index\" rel=\"noopener\" target=\"_blank\">primary key</a>. It lets pacman trust our keyring and mirror list."
     },
     "installKeyring": {
       "title": "Install the keyring and mirror list",

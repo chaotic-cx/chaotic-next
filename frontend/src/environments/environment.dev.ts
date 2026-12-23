@@ -11,7 +11,7 @@ export const environment: EnvironmentModel = {
   metricsUrl: 'https://metrics.chaotic.cx',
   mirrorsUrl: 'http://localhost:4201/router/mirrors.json',
   pkgUrl: 'https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64/',
-  primaryKey: '3056513887B78AEB',
+  primaryKey: 'EF925EA60F33D0CB85C44AD13056513887B78AEB',
   repoApiUrl: 'https://gitlab.com/api/v4/projects/54867625',
   repoUrl: 'https://gitlab.com/chaotic-aur/pkgbuilds/-/tree/main/',
   repoUrlGaruda: 'https://gitlab.com/garuda-linux/pkgbuilds/-/tree/main/',

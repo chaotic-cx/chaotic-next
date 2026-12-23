@@ -20,7 +20,7 @@
   "setup": {
     "importKey": {
       "title": "Signing-Key importieren",
-      "text": "Lade den <a href=\"https://keyserver.ubuntu.com/pks/lookup?search=3056513887B78AEB&amp;fingerprint=on&amp;op=index\" rel=\"noopener\" target=\"_blank\">Signing-Key</a> herunter und signiere ihn lokal. Damit vertraut Pacman unserem Keyring und der Mirror-Liste."
+      "text": "Lade den <a href=\"https://keyserver.ubuntu.com/pks/lookup?search=EF925EA60F33D0CB85C44AD13056513887B78AEB&amp;fingerprint=on&amp;op=index\" rel=\"noopener\" target=\"_blank\">Signing-Key</a> herunter und signiere ihn lokal. Damit vertraut Pacman unserem Keyring und der Mirror-Liste."
     },
     "installKeyring": {
       "title": "Keyring und Mirror-Liste installieren",
