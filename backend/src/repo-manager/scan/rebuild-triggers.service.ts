@@ -58,7 +58,7 @@ export class RebuildTriggerService {
       ? await this.hydrate(
           await this.compute.run('detectArchTriggers', {
             repoId: repo.id,
-            changedIds: changed.map((pkg) => pkg.id),
+            changes: changed.map(({ id, previousVersion }) => ({ id, previousVersion })),
             strictPluginOwners: settings.strictPluginOwners ?? [],
           }),
         )

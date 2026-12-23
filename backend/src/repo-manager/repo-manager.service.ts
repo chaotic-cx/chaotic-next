@@ -189,10 +189,14 @@ export class RepoManagerService implements OnModuleInit {
     }
   }
 
-  async updateChaoticVersions(): Promise<void> {
+  private async refreshRepos(): Promise<void> {
     this.repos = await this.repoRepository.find({
       where: { isActive: true, dbPath: Not(IsNull()) },
     });
+  }
+
+  async updateChaoticVersions(): Promise<void> {
+    await this.refreshRepos();
     await this.repoManager.updateChaoticDatabaseVersions(this.repos);
   }
 
@@ -236,7 +240,8 @@ export class RepoManagerService implements OnModuleInit {
 
     this.repoManager.status = RepoStatus.ACTIVE;
     try {
-      await this.repoManager.pullArchlinuxPackages();
+      await this.refreshRepos();
+      await this.repoManager.pullArchlinuxPackages(this.repos);
       await this.repoManager.scanChangedArchPackages();
     } finally {
       this.repoManager.status = RepoStatus.INACTIVE;
@@ -244,7 +249,8 @@ export class RepoManagerService implements OnModuleInit {
   }
 
   async indexArchMirror(): Promise<IndexResult> {
-    return this.repoManager.indexArchMirror();
+    await this.refreshRepos();
+    return this.repoManager.indexArchMirror(this.repos);
   }
 
   async indexChaoticRepo(): Promise<IndexResult> {
@@ -745,7 +751,8 @@ export class RepoManagerService implements OnModuleInit {
 
     this.repoManager.status = RepoStatus.ACTIVE;
     try {
-      await this.repoManager.pullArchlinuxPackages();
+      await this.refreshRepos();
+      await this.repoManager.pullArchlinuxPackages(this.repos);
 
       /**
        * When the signal scanner is enabled, download the changed packages from
@@ -766,37 +773,29 @@ export class RepoManagerService implements OnModuleInit {
         return;
       }
 
-      const { results, allSucceeded } = await this.startRunForEachRepo(run);
+      const results = await this.startRunForEachRepo(run);
       this.summarizeChanges(results, this.repoManager);
-
-      // A change stays pending until every repo processed it. A failed repo retries it on the next run.
-      if (allSucceeded) {
-        await this.repoManager.markChangesProcessed();
-      } else {
-        this.pino.warn(run, 'Not every repo processed the Arch changes, keeping them pending for the next run');
-      }
     } finally {
       this.repoManager.status = RepoStatus.INACTIVE;
       await this.clearReportCache();
     }
   }
 
-  private async startRunForEachRepo(run: {
-    runId: string;
-    component: string;
-  }): Promise<{ results: BumpResult[]; allSucceeded: boolean }> {
+  private async startRunForEachRepo(run: { runId: string; component: string }): Promise<BumpResult[]> {
     const results: BumpResult[] = [];
-    let allSucceeded = true;
     for (const repo of this.repos) {
       try {
         results.push(await this.repoManager.startRun(repo));
+        await this.repoManager.markChangesProcessed(repo);
       } catch (err: unknown) {
-        allSucceeded = false;
-        this.pino.error({ ...run, err, repo: repo.name }, 'Rebuild-trigger run failed for repo');
+        this.pino.error(
+          { ...run, err, repo: repo.name },
+          'Rebuild-trigger run failed for repo, its Arch changes stay pending',
+        );
       }
     }
 
-    return { results, allSucceeded };
+    return results;
   }
 
   createRepoManager(): RepoManager {

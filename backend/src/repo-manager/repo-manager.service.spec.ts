@@ -394,7 +394,7 @@ describe('RepoManagerService.run', () => {
       {} as HttpService,
       { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as unknown as PinoLogger,
       {} as Repository<ArchlinuxPackage>,
-      {} as Repository<Repo>,
+      { find: async () => [{ name: 'chaotic-aur' }, { name: 'garuda' }] } as unknown as Repository<Repo>,
       {} as Repository<Package>,
       {} as Repository<PackageElfAnalysis>,
       { recomputeBroken: vi.fn(async () => undefined) } as unknown as SignalScanService,
@@ -418,10 +418,8 @@ describe('RepoManagerService.run', () => {
       startRun: vi.fn(startRun),
       markChangesProcessed: vi.fn(async () => undefined),
     };
-    Object.assign(service as unknown as { repoManager: RepoManager; repos: Repo[] }, {
-      repoManager: manager,
-      repos: [{ name: 'chaotic-aur' }, { name: 'garuda' }],
-    });
+    Object.assign(service as unknown as { repoManager: RepoManager }, { repoManager: manager });
+
     return { service, manager };
   }
 
@@ -444,23 +442,16 @@ describe('RepoManagerService.run', () => {
     expect(manager.startRun).toHaveBeenCalledTimes(2);
   });
 
-  it('marks the changes processed when every repo succeeded', async () => {
-    const { service, manager } = runService(async (repo) => ({ repo: repo.name, bumped: [] }));
-
-    await service.run();
-
-    expect(manager.markChangesProcessed).toHaveBeenCalledOnce();
-  });
-
-  it('keeps the changes pending and still runs the other repos when one repo fails', async () => {
+  it('keeps the changes pending only for the repo that fails', async () => {
     const { service, manager } = runService(async (repo) => {
       if (repo.name === 'chaotic-aur') throw new Error('gitlab unavailable');
+
       return { repo: repo.name, bumped: [] };
     });
 
     await service.run();
 
     expect(manager.startRun).toHaveBeenCalledTimes(2);
-    expect(manager.markChangesProcessed).not.toHaveBeenCalled();
+    expect(manager.markChangesProcessed).toHaveBeenCalledExactlyOnceWith({ name: 'garuda' });
   });
 });

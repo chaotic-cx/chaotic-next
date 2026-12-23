@@ -190,7 +190,7 @@ describe('Bump pipeline (e2e, real PostgreSQL)', () => {
     const reader = fakeReader({ 'kicad-git/.CI/config': 'CI_REBUILD_TRIGGERS=boost:poppler:protobuf\n' });
     const commitBumps = vi.fn().mockResolvedValue(undefined);
     const repoManager = makeOrchestrator({ writer: { commitBumps }, reader });
-    repoManager.changedArchPackages = [boost];
+    repoManager.pendingChanges = new Map([[repo.id, [boost]]]);
 
     const result = await repoManager.startRun(repo);
 
@@ -305,7 +305,7 @@ describe('Bump pipeline (e2e, real PostgreSQL)', () => {
       signalScanEnabled: true,
     });
     const changed = await dataSource.getRepository(ArchlinuxPackage).find();
-    repoManager.changedArchPackages = changed;
+    repoManager.pendingChanges = new Map([[repo.id, changed]]);
 
     const result = await repoManager.startRun(repo);
 
@@ -330,6 +330,31 @@ describe('Bump pipeline (e2e, real PostgreSQL)', () => {
     expect(bump!.bumpType).toBe(BumpType.PLUGIN);
     expect(bump!.trigger).toBe(kwinId);
     expect(bump!.triggerFrom).toBe(TriggerType.ARCH);
+  });
+
+  it('keeps an Arch change pending for the repo that did not process it', async () => {
+    const processed = await e2e.seedRepo({ name: 'chaotic-aur' });
+    const failed = await e2e.seedRepo({ name: 'garuda' });
+    const repos = [processed, failed];
+    await e2e.seedArchlinuxPackage({ pkgname: 'clang', version: '22.1.8', pkgrel: 1 });
+    const mirror = e2e.app.get(ArchMirrorService, { strict: false });
+    const settings: RepoSettings = { regenDatabase: false, abiDryRun: false };
+    const sync = async (version: string): Promise<(string | null)[][]> => {
+      const metaData = { buildDate: '0', filename: `clang-${version}.pkg.tar.zst` };
+      const release = { name: 'clang', base: 'clang', version, pkgrel: 1, bump: 0, repoName: 'extra', metaData };
+      await mirror['determineChangedPackages']([release], settings, repos);
+      const pending = await mirror.findPendingChanges(repos);
+
+      return repos.map((repo) => (pending.get(repo.id) ?? []).map((pkg) => pkg.previousVersion));
+    };
+
+    expect(await sync('23.1.1')).toEqual([['22.1.8-1'], ['22.1.8-1']]);
+
+    const pending = await mirror.findPendingChanges(repos);
+    await mirror.clearPendingChanges(pending.get(processed.id) ?? [], processed);
+
+    expect(await sync('23.1.1')).toEqual([[], ['22.1.8-1']]);
+    expect(await sync('24.1.0')).toEqual([['23.1.1-1'], ['22.1.8-1']]);
   });
 
   it('startRun bumps a consumer on a version-node break (onnxruntime VERS_1.28.0 -> VERS_1.29.0)', async () => {
@@ -395,7 +420,7 @@ describe('Bump pipeline (e2e, real PostgreSQL)', () => {
     const commitBumps = vi.fn().mockResolvedValue(undefined);
     const repoManager = makeOrchestrator({ writer: { commitBumps }, reader, signalScanEnabled: true });
     const changed = await dataSource.getRepository(ArchlinuxPackage).find();
-    repoManager.changedArchPackages = changed;
+    repoManager.pendingChanges = new Map([[repo.id, changed]]);
 
     const result = await repoManager.startRun(repo);
 
@@ -481,7 +506,7 @@ describe('Bump pipeline (e2e, real PostgreSQL)', () => {
         reader: fakeReader({ 'consumer/.CI/config': '' }),
         signalScanEnabled: true,
       });
-      repoManager.changedArchPackages = scenario.isPending ? [owner] : [];
+      repoManager.pendingChanges = new Map([[repo.id, scenario.isPending ? [owner] : []]]);
       const { bumped } = await repoManager.startRun(repo);
 
       return bumped.map(({ pkg }) => pkg.pkgname);

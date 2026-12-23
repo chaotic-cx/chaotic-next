@@ -96,6 +96,9 @@ const ABI_BREAK_DETAILS_LIMIT = 1;
 // How many pkgIds one `IN (...)` analysis query may contain, to bound result-set size.
 const ANALYSIS_QUERY_BATCH_SIZE = 500;
 
+// Symbol tables take megabytes per package.
+const OWNER_PAIR_BATCH_SIZE = 25;
+
 // The build mirror can lag behind Arch, so a break gets one retry.
 const MAX_REBUILDS_PER_BREAK = 2;
 
@@ -118,13 +121,7 @@ function isArchOwner(owner: ChangedOwner): owner is ArchlinuxPackage {
   return 'previousVersion' in owner;
 }
 
-/**
- * Shared state for broken-deps detection. Built once per change set and
- * reused across every consumer, so the provided-soname index, runtime
- * versions and the provided sonames before and after the change load once.
- */
-interface BrokenDepsContext {
-  changed: ChangedOwner[];
+interface ProvidedLibraries {
   // soname -> set of provider pkgnames (real providers, latest analysis per package).
   providedByPkgname: Map<string, Set<string>>;
   // Stems of all provided sonames, to tell whether a rebuild has a successor to link against.
@@ -132,6 +129,15 @@ interface BrokenDepsContext {
   // pacman installs these transitively, so they always count as provided.
   archProvidedSonames: Set<string>;
   runtimes: Partial<Record<RuntimeName, string | null>>;
+}
+
+/**
+ * Shared state for broken-deps detection. Built once per change set and
+ * reused across every consumer, so the provided-soname index, runtime
+ * versions and the provided sonames before and after the change load once.
+ */
+interface BrokenDepsContext extends ProvidedLibraries {
+  changed: ChangedOwner[];
   previousProvidedByPkg: Map<number, Set<string>>;
   currentProvidedByPkg: Map<number, Set<string>>;
   // Version nodes each changed pkg provided before the change, per soname.
@@ -167,6 +173,9 @@ export interface DetectedTriggerDto {
   isMissedBreak?: boolean;
 }
 
+// `previousVersion` is the last release that the checked repo processed.
+export type ArchChange = Pick<ArchlinuxPackage, 'id' | 'previousVersion'>;
+
 function toDto(trigger: DetectedTrigger): DetectedTriggerDto {
   return {
     bumpType: trigger.bumpType,
@@ -192,12 +201,10 @@ export class TriggerDetector {
    */
   async detectArchTriggers(
     repoId: number,
-    changedIds: number[],
+    changes: ArchChange[],
     strictPluginOwners: string[] = [],
   ): Promise<Map<string, DetectedTriggerDto>> {
-    const changed = changedIds.length
-      ? await this.archlinuxPackageRepository.find({ where: { id: In(changedIds) } })
-      : [];
+    const changed = await this.loadChangedPackages(changes);
     const changedOwners = changed.filter((pkg) => !isRemoved(pkg)).map(toOwnerDescriptor);
     const strictOwners = changedStrictOwners(changed, strictPluginOwners);
     const pluginBreakIndex = await this.buildPluginBreakIndex(changedOwners);
@@ -207,6 +214,9 @@ export class TriggerDetector {
     const consumerAnalyses = await this.loadLatestChaoticAnalyses(
       [...outputsByPkgbase.values()].flat().map((pkg) => pkg.id),
     );
+
+    let libraries: Promise<ProvidedLibraries> | undefined;
+    const librariesOnce = (): Promise<ProvidedLibraries> => (libraries ??= this.loadProvidedLibraries());
 
     const detected = new Map<string, DetectedTriggerDto>();
 
@@ -228,7 +238,7 @@ export class TriggerDetector {
       }
 
       if (!trigger) {
-        trigger = await this.missedBreakTriggerFor(pkgbaseDir, repoId, outputs, consumerAnalyses);
+        trigger = await this.missedBreakTriggerFor(pkgbaseDir, repoId, outputs, consumerAnalyses, librariesOnce);
       }
 
       if (trigger) {
@@ -239,6 +249,18 @@ export class TriggerDetector {
     this.pino.info({ count: detected.size, repoId }, 'Found packages to rebuild');
 
     return detected;
+  }
+
+  private async loadChangedPackages(changes: ArchChange[]): Promise<ArchlinuxPackage[]> {
+    if (changes.length === 0) return [];
+
+    const baselines = new Map(changes.map(({ id, previousVersion }) => [id, previousVersion]));
+    const packages = await this.archlinuxPackageRepository.find({ where: { id: In([...baselines.keys()]) } });
+    for (const pkg of packages) {
+      pkg.previousVersion = baselines.get(pkg.id) ?? null;
+    }
+
+    return packages;
   }
 
   /**
@@ -287,8 +309,16 @@ export class TriggerDetector {
 
     this.pino.debug({ owners: withPrevious.length }, 'Building plugin-break index');
 
-    const pairs = await this.loadOwnerAnalysisPairs(withPrevious);
-    for (const owner of withPrevious) {
+    for (let offset = 0; offset < withPrevious.length; offset += OWNER_PAIR_BATCH_SIZE) {
+      await this.addOwnerBreaks(index, withPrevious.slice(offset, offset + OWNER_PAIR_BATCH_SIZE));
+    }
+
+    return index;
+  }
+
+  private async addOwnerBreaks(index: Map<string, PluginBreakIndexEntry>, owners: OwnerDescriptor[]): Promise<void> {
+    const pairs = await this.loadOwnerAnalysisPairs(owners);
+    for (const owner of owners) {
       const pair = pairs.get(ownerPairKey(owner));
       if (!pair?.previous || !pair.current) {
         this.pino.debug(
@@ -307,8 +337,6 @@ export class TriggerDetector {
         index.set(encodeOwnerKey(owner.pkgType, owner.pkgId), entry);
       }
     }
-
-    return index;
   }
 
   private async loadOwnerAnalysisPairs(
@@ -349,7 +377,10 @@ export class TriggerDetector {
       }
     }
 
-    const analyses = await this.elfAnalysisRepository.find({ where: versionsToLoad });
+    const analyses = await this.elfAnalysisRepository.find({
+      where: versionsToLoad,
+      select: { pkgType: true, pkgId: true, version: true, exportedSymbols: true, vtables: true },
+    });
     const byVersion = new Map(analyses.map((a) => [`${a.pkgType}|${a.pkgId}|${a.version}`, a]));
 
     const pairs = new Map<string, { previous?: PackageElfAnalysis; current?: PackageElfAnalysis }>();
@@ -485,38 +516,36 @@ export class TriggerDetector {
     const map = new Map<number, PackageElfAnalysis>();
     if (pkgIds.length === 0) return map;
 
-    const rows: PackageElfAnalysis[] = [];
+    const releases = await loadCurrentReleases(this.archlinuxPackageRepository, this.packagesRepository);
+    let loaded = 0;
     for (let offset = 0; offset < pkgIds.length; offset += ANALYSIS_QUERY_BATCH_SIZE) {
       const batch = pkgIds.slice(offset, offset + ANALYSIS_QUERY_BATCH_SIZE);
-      rows.push(
-        ...(await this.elfAnalysisRepository.find({
-          where: { pkgType: pkgTypeOf(TriggerType.CHAOTIC), pkgId: In(batch) },
-          select: {
-            pkgType: true,
-            pkgId: true,
-            version: true,
-            files: true,
-            neededSonames: true,
-            providedSonames: true,
-            importedSymbols: true,
-            neededVersionNodes: true,
-            pluginOf: true,
-            broken: true,
-            brokenReasons: true,
-            brokenSince: true,
-            scannedAt: true,
-          },
-        })),
-      );
+      const rows = await this.elfAnalysisRepository.find({
+        where: { pkgType: pkgTypeOf(TriggerType.CHAOTIC), pkgId: In(batch) },
+        select: {
+          pkgType: true,
+          pkgId: true,
+          version: true,
+          files: true,
+          neededSonames: true,
+          providedSonames: true,
+          importedSymbols: true,
+          neededVersionNodes: true,
+          pluginOf: true,
+          broken: true,
+          brokenReasons: true,
+          brokenSince: true,
+          scannedAt: true,
+        },
+      });
+      loaded += rows.length;
+
+      for (const [key, row] of currentAnalyses(rows, (candidate) => String(candidate.pkgId), releases)) {
+        map.set(Number(key), row);
+      }
     }
 
-    this.pino.debug({ analyses: rows.length, packages: pkgIds.length }, 'Loaded latest Chaotic analyses');
-
-    const releases = await loadCurrentReleases(this.archlinuxPackageRepository, this.packagesRepository);
-    const latest = currentAnalyses(rows, (row) => String(row.pkgId), releases);
-    for (const [key, row] of latest) {
-      map.set(Number(key), row);
-    }
+    this.pino.debug({ analyses: loaded, packages: pkgIds.length }, 'Loaded latest Chaotic analyses');
 
     return map;
   }
@@ -901,6 +930,7 @@ export class TriggerDetector {
     repoId: number,
     outputs: Package[],
     consumerAnalyses: Map<number, PackageElfAnalysis>,
+    librariesOnce: () => Promise<ProvidedLibraries>,
   ): Promise<DetectedTrigger | null> {
     for (const output of outputs) {
       const analysis = consumerAnalyses.get(output.id);
@@ -914,13 +944,14 @@ export class TriggerDetector {
       const bumpedPkgId = pkgbasePkg ? pkgbasePkg.id : output.id;
       if (!(await this.isUncoveredBreak(bumpedPkgId, analysis, analysis.brokenSince))) continue;
 
-      const { deps, stems } = await this.currentBrokenDependencies(analysis);
-      if (!deps.some((dep) => hasSuccessor(dep, stems))) {
+      const libraries = await librariesOnce();
+      const deps = currentBrokenDependencies(analysis, libraries);
+      if (!deps.some((dep) => hasSuccessor(dep, libraries.providedSonameStems))) {
         this.pino.info({ pkgname: output.pkgname }, 'No rebuild fixes the missed break, skipping');
         continue;
       }
 
-      const culprit = await this.blameMissedBreak(deps, outputs);
+      const culprit = await this.blameMissedBreak(deps, outputs, libraries);
       if (!culprit) {
         this.pino.warn({ pkgname: output.pkgname }, 'Broken package has no package to blame, skipping rebuild');
         continue;
@@ -1088,21 +1119,17 @@ export class TriggerDetector {
     return brokeAfterBuild || rebuilds > 0;
   }
 
-  private async currentBrokenDependencies(
-    consumer: PackageElfAnalysis,
-  ): Promise<{ deps: BrokenDependency[]; stems: Set<string> }> {
-    const [{ providedByPkgname }, runtimes] = await Promise.all([
+  private async loadProvidedLibraries(): Promise<ProvidedLibraries> {
+    const [{ providedByPkgname, archProvidedSonames }, runtimes] = await Promise.all([
       this.loadSonameProviders(),
       loadRuntimeVersions(this.archlinuxPackageRepository),
     ]);
-    const deps = findBrokenDependencies({
-      neededSonames: consumer.neededSonames,
-      files: consumer.files,
-      providedSonames: new Set(providedByPkgname.keys()),
+    return {
+      providedByPkgname,
+      archProvidedSonames,
+      providedSonameStems: sonameStems(providedByPkgname.keys()),
       runtimes,
-      selfProvidedSonames: consumer.providedSonames,
-    });
-    return { deps, stems: sonameStems(providedByPkgname.keys()) };
+    };
   }
 
   /**
@@ -1113,6 +1140,7 @@ export class TriggerDetector {
   private async blameMissedBreak(
     deps: BrokenDependency[],
     outputs: Package[],
+    libraries: ProvidedLibraries,
   ): Promise<{ owner: ChangedOwner; triggerFrom: TriggerType } | null> {
     const ownIds = new Set(outputs.map((pkg) => pkg.id));
     for (const dep of deps) {
@@ -1123,7 +1151,7 @@ export class TriggerDetector {
 
       if (dep.kind === 'soname' && dep.soname) {
         const provider =
-          (await this.lastProviderOf(dep.soname, ownIds)) ?? (await this.archFamilyProviderOf(dep.soname));
+          (await this.lastProviderOf(dep.soname, ownIds)) ?? (await this.archFamilyProviderOf(dep.soname, libraries));
         if (provider) return provider;
       }
     }
@@ -1133,8 +1161,8 @@ export class TriggerDetector {
 
   private async archFamilyProviderOf(
     soname: string,
+    { providedByPkgname, archProvidedSonames }: ProvidedLibraries,
   ): Promise<{ owner: ChangedOwner; triggerFrom: TriggerType } | null> {
-    const { providedByPkgname, archProvidedSonames } = await this.loadSonameProviders();
     for (const provided of archProvidedSonames) {
       if (!sameLibraryFamily(provided, soname)) continue;
 
@@ -1171,6 +1199,16 @@ export class TriggerDetector {
     const owner = await this.packagesRepository.findOne({ where: { id: provider.pkgId } });
     return owner ? { owner, triggerFrom: TriggerType.CHAOTIC } : null;
   }
+}
+
+function currentBrokenDependencies(consumer: PackageElfAnalysis, libraries: ProvidedLibraries): BrokenDependency[] {
+  return findBrokenDependencies({
+    neededSonames: consumer.neededSonames,
+    files: consumer.files,
+    providedSonames: new Set(libraries.providedByPkgname.keys()),
+    runtimes: libraries.runtimes,
+    selfProvidedSonames: consumer.providedSonames,
+  });
 }
 
 function brokenDepsTrigger(

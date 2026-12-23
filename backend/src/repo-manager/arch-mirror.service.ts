@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { In, IsNull, Repository } from 'typeorm';
+import { type Repo } from '../builder/builder.entity';
 import {
   IndexCandidate,
   IndexResult,
@@ -19,7 +20,13 @@ import { ARCH } from '../utils/constants';
 import { downloadFile } from '../utils/download';
 import { errorCode } from '../utils/functions';
 import { extractPacmanDatabase, parsePacmanDatabases } from './offline/pacman-parse';
-import { ArchlinuxPackage, bulkGetOrCreateArch, isRemoved, PackageElfAnalysis } from './repo-manager.entity';
+import {
+  ArchlinuxPackage,
+  ArchPendingChange,
+  bulkGetOrCreateArch,
+  isRemoved,
+  PackageElfAnalysis,
+} from './repo-manager.entity';
 import { saveInBatches } from './save';
 import { type ScanJob, SignalScanService } from './scan';
 import { pkgTypeOf, releaseVersion } from './signal';
@@ -28,15 +35,10 @@ const ARCH_REPOS = ['core', 'extra', 'multilib'] as const;
 const DEFAULT_MIRROR_URL = 'https://arch.mirror.constant.com';
 const ARCH_DATABASE_URL = (mirrorUrl: string, repo: string): string => `${mirrorUrl}/${repo}/os/x86_64/${repo}.files`;
 
-/**
- * While a change is pending, `previousVersion` keeps the last processed release, so a second update compares against the right baseline.
- */
-export function recordVersionChange(row: ArchlinuxPackage): void {
-  if (!row.triggersPending) {
-    row.previousVersion = releaseVersion(row);
-  }
+export type PendingChanges = Map<Repo['id'], ArchlinuxPackage[]>;
 
-  row.triggersPending = true;
+export function recordVersionChange(row: ArchlinuxPackage): void {
+  row.previousVersion = releaseVersion(row);
   row.lastUpdated = new Date();
 }
 
@@ -75,6 +77,8 @@ export class ArchMirrorService {
   constructor(
     @InjectRepository(ArchlinuxPackage)
     private readonly archPkgRepository: Repository<ArchlinuxPackage>,
+    @InjectRepository(ArchPendingChange)
+    private readonly pendingChangeRepository: Repository<ArchPendingChange>,
     @InjectRepository(PackageElfAnalysis)
     private readonly elfAnalysisRepository: Repository<PackageElfAnalysis>,
     private readonly httpService: HttpService,
@@ -85,12 +89,11 @@ export class ArchMirrorService {
   /**
    * Returns every pending change, also those of earlier runs that did not complete.
    */
-  async pullChangedArchPackages(settings: RepoSettings): Promise<ArchlinuxPackage[]> {
+  async pullChangedArchPackages(settings: RepoSettings, repos: Repo[]): Promise<PendingChanges> {
     const tempDir: string = await mkdtemp(join(tmpdir(), 'chaotic-'));
     this.pino.info('Started pulling Archlinux databases');
     this.pino.debug({ tempDir }, 'Created temporary directory');
     const mirrorUrl = settings.mirrorUrl ?? DEFAULT_MIRROR_URL;
-
     const downloads: PromiseSettledResult<RepoWorkDir | null>[] = await Promise.allSettled(
       ARCH_REPOS.map(async (repo) => {
         const repoDir = join(tempDir, repo);
@@ -111,14 +114,53 @@ export class ArchMirrorService {
       download.status === 'fulfilled' ? download.value : null,
     );
     const currentArchVersions: ParsedPackage[] = await this.parsePacmanDatabases(pulled);
-    await this.determineChangedPackages(currentArchVersions, settings);
+    await this.determineChangedPackages(currentArchVersions, settings, repos);
 
     await this.cleanUp([tempDir]);
-    return this.findPendingPackages();
+
+    return this.findPendingChanges(repos);
   }
 
-  findPendingPackages(): Promise<ArchlinuxPackage[]> {
-    return this.archPkgRepository.find({ where: { triggersPending: true } });
+  /**
+   * `previousVersion` of each returned package is the last release that the repo processed.
+   */
+  async findPendingChanges(repos: Repo[]): Promise<PendingChanges> {
+    const rows = await this.pendingChangeRepository.find({ where: { repoId: In(repos.map((repo) => repo.id)) } });
+    const packages = await this.archPkgRepository.find({
+      where: { id: In([...new Set(rows.map((row) => row.archPkgId))]) },
+    });
+    const packageById = new Map(packages.map((pkg) => [pkg.id, pkg]));
+    const pending: PendingChanges = new Map(repos.map((repo) => [repo.id, []]));
+    for (const { archPkgId, repoId, previousVersion } of rows) {
+      const pkg = packageById.get(archPkgId);
+      if (pkg) {
+        pending.get(repoId)?.push(Object.assign(new ArchlinuxPackage(), pkg, { previousVersion }));
+      }
+    }
+
+    return pending;
+  }
+
+  private async saveChanges(rows: ArchlinuxPackage[], changed: ArchlinuxPackage[], repos: Repo[]): Promise<void> {
+    await this.archPkgRepository.manager.transaction(async (manager) => {
+      await saveInBatches(manager.getRepository(ArchlinuxPackage), rows);
+      await this.addPendingChanges(manager.getRepository(ArchPendingChange), changed, repos);
+    });
+  }
+
+  private async addPendingChanges(
+    repository: Repository<ArchPendingChange>,
+    changed: ArchlinuxPackage[],
+    repos: Repo[],
+  ): Promise<void> {
+    const existing = await repository.find({ where: { archPkgId: In(changed.map((pkg) => pkg.id)) } });
+    const pendingKeys = new Set(existing.map((row) => `${row.repoId}:${row.archPkgId}`));
+    const added = repos.flatMap((repo) =>
+      changed
+        .filter((pkg) => !pendingKeys.has(`${repo.id}:${pkg.id}`))
+        .map((pkg) => ({ archPkgId: pkg.id, repoId: repo.id, previousVersion: pkg.previousVersion })),
+    );
+    await saveInBatches(repository, added);
   }
 
   /**
@@ -129,10 +171,11 @@ export class ArchMirrorService {
     return packages.filter((pkg) => isRemoved(pkg) || scanned.has(pkg.id));
   }
 
-  async clearTriggersPending(packages: ArchlinuxPackage[]): Promise<void> {
+  async clearPendingChanges(packages: ArchlinuxPackage[], repo?: Repo): Promise<void> {
     if (packages.length === 0) return;
 
-    await this.archPkgRepository.update({ id: In(packages.map((pkg) => pkg.id)) }, { triggersPending: false });
+    const archPkgId = In(packages.map((pkg) => pkg.id));
+    await this.pendingChangeRepository.delete(repo ? { archPkgId, repoId: repo.id } : { archPkgId });
   }
 
   private async scannedPkgIds(packages: ArchlinuxPackage[]): Promise<Set<number>> {
@@ -143,7 +186,6 @@ export class ArchMirrorService {
     if (where.length === 0) return new Set();
 
     const rows = await this.elfAnalysisRepository.find({ where, select: { pkgId: true } });
-
     return new Set(rows.map((row) => row.pkgId));
   }
 
@@ -181,7 +223,6 @@ export class ArchMirrorService {
               url: `${mirrorUrl}/${candidate}/os/x86_64/${filename}`,
               method: 'HEAD',
             });
-
             return head.status === 200 ? candidate : undefined;
           } catch {
             return undefined;
@@ -227,7 +268,7 @@ export class ArchMirrorService {
   /**
    * One-off bootstrap of the signal index. Skips packages that already have a current analysis.
    */
-  async indexArchMirror(settings: RepoSettings): Promise<IndexResult> {
+  async indexArchMirror(settings: RepoSettings, repos: Repo[]): Promise<IndexResult> {
     const tempDir: string = await mkdtemp(join(tmpdir(), 'chaotic-index-'));
     this.pino.info('Started indexing the full Arch mirror');
 
@@ -259,6 +300,7 @@ export class ArchMirrorService {
         .map((pkg) => pkg.name) as string[];
       const archByName = await bulkGetOrCreateArch(archPkgNames, this.archPkgRepository);
       const archToUpdate: ArchlinuxPackage[] = [];
+      const changed = new Set<ArchlinuxPackage>();
       for (const pkg of parsed) {
         if (!pkg.name || !pkg.metaData?.filename) continue;
 
@@ -267,6 +309,7 @@ export class ArchMirrorService {
 
         if (archPkg.version && releaseVersion(archPkg) !== releaseVersion(pkg)) {
           recordVersionChange(archPkg);
+          changed.add(archPkg);
         }
 
         applyParsedRelease(archPkg, pkg);
@@ -288,11 +331,12 @@ export class ArchMirrorService {
           if (!currentNames.has(row.pkgname) && !archToUpdate.includes(row)) {
             recordRemoval(row);
             archToUpdate.push(row);
+            changed.add(row);
           }
         }
       }
 
-      await saveInBatches(this.archPkgRepository, archToUpdate);
+      await this.saveChanges(archToUpdate, [...changed], repos);
       const result: IndexResult = await this.indexCandidates(candidates, tempDir);
 
       /**
@@ -304,6 +348,7 @@ export class ArchMirrorService {
         { scanned: result.scanned, skipped: result.skipped, failed: result.failed },
         'Full Arch mirror index done',
       );
+
       return result;
     } finally {
       await this.cleanUp([tempDir]);
@@ -320,7 +365,6 @@ export class ArchMirrorService {
     const existing = await this.elfAnalysisRepository.find({
       select: { pkgId: true, pkgType: true, version: true },
     });
-
     const indexed = new Set(existing.map((a) => `${a.pkgType}:${a.pkgId}:${a.version}`));
 
     const result: IndexResult = { scanned: 0, skipped: 0, failed: 0 };
@@ -375,13 +419,13 @@ export class ArchMirrorService {
       method: 'GET',
       responseType: 'arraybuffer',
     });
-
     const fileData: Buffer = Buffer.from(dbDownload.data);
     await mkdir(repoDir, { recursive: true });
 
     try {
       await writeFile(join(repoDir, `${repo}.files`), fileData);
       this.pino.debug({ repo }, 'Done pulling database');
+
       return {
         path: join(repoDir, `${repo}.files`),
         name: repo,
@@ -404,6 +448,7 @@ export class ArchMirrorService {
 
           this.pino.debug({ path: repo.path }, 'Unpacking database');
           await extractPacmanDatabase(repo.path, workDir);
+
           return { path: workDir, name: repo.name, workDir };
         } catch (err: unknown) {
           this.pino.error({ err }, 'Failed to extract database');
@@ -424,7 +469,11 @@ export class ArchMirrorService {
   /**
    * Split packages are included: the subpackages (llvm-libs, gcc-libs, boost-libs) ship most sonames.
    */
-  private async determineChangedPackages(currentArchVersions: ParsedPackage[], settings: RepoSettings): Promise<void> {
+  private async determineChangedPackages(
+    currentArchVersions: ParsedPackage[],
+    settings: RepoSettings,
+    repos: Repo[],
+  ): Promise<void> {
     if (currentArchVersions.length === 0) {
       this.pino.error('No packages found in databases');
       return;
@@ -440,15 +489,8 @@ export class ArchMirrorService {
     );
 
     const currentNames = new Set(currentArchVersions.map((p) => p.name).filter((n): n is string => !!n));
-    const changed: ArchlinuxPackage[] = [];
-    const changedByName = new Map<string, ArchlinuxPackage>();
-    const markChanged = (row: ArchlinuxPackage): void => {
-      if (!changedByName.has(row.pkgname)) {
-        changedByName.set(row.pkgname, row);
-        changed.push(row);
-      }
-    };
-
+    const reactivated: ArchlinuxPackage[] = [];
+    const changed = new Set<ArchlinuxPackage>();
     for (const pkg of currentArchVersions) {
       if (!pkg.name) continue;
 
@@ -459,51 +501,50 @@ export class ArchMirrorService {
       if (!settings.regenDatabase && archPkg.version && releaseVersion(archPkg) === releaseVersion(pkg)) {
         if (archPkg.deactivatedAt !== null) {
           archPkg.deactivatedAt = null;
-          markChanged(archPkg);
+          reactivated.push(archPkg);
         }
 
         continue;
       }
 
-      if (settings.regenDatabase) {
-        archPkg.triggersPending = true;
-      } else {
+      if (!settings.regenDatabase) {
         this.pino.info({ pkgname: pkg.name }, 'Package has changed, updating records');
         recordVersionChange(archPkg);
       }
 
       applyParsedRelease(archPkg, pkg);
-      markChanged(archPkg);
+      changed.add(archPkg);
     }
 
-    await this.deactivateRemovedPackages(currentArchVersions, currentNames, markChanged);
+    for (const row of await this.deactivateRemovedPackages(currentArchVersions, currentNames)) {
+      changed.add(row);
+    }
 
-    // Persist updates in batches instead of one fire-and-forget save per package.
-    await saveInBatches(this.archPkgRepository, changed);
+    await this.saveChanges([...reactivated, ...changed], [...changed], repos);
 
-    this.pino.debug({ count: changed.length }, 'Done determining changed packages');
+    this.pino.debug({ count: changed.size }, 'Done determining changed packages');
   }
 
   private async deactivateRemovedPackages(
     currentArchVersions: ParsedPackage[],
     currentNames: Set<string>,
-    markChanged: (row: ArchlinuxPackage) => void,
-  ): Promise<void> {
+  ): Promise<ArchlinuxPackage[]> {
     if (!coversEveryRepo(currentArchVersions)) {
       this.pino.warn('Not every Arch database was parsed, skipping the removal of packages');
-      return;
+      return [];
     }
 
     const activeRows = await this.archPkgRepository.find({ where: { deactivatedAt: IsNull() } });
     const removed = activeRows.filter((row) => !currentNames.has(row.pkgname));
     for (const row of removed) {
       recordRemoval(row);
-      markChanged(row);
     }
 
     if (removed.length > 0) {
       this.pino.info({ pkgnames: removed.map((row) => row.pkgname) }, 'Deactivating Arch packages no longer in DBs');
     }
+
+    return removed;
   }
 
   async cleanUp(dirs: string[]): Promise<void> {

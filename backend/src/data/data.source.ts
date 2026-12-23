@@ -46,7 +46,7 @@ import { AurScanMetric } from '../diff-scan/aur-scan-metric.entity';
 import { NotificationPreference } from '../notifications/notification-preference.entity';
 import { NotificationSubscription } from '../notifications/notification-subscription.entity';
 import { PortableBuild } from '../portable-builder/portable-build.entity';
-import { ArchlinuxPackage, PackageBump, PackageElfAnalysis } from '../repo-manager/repo-manager.entity';
+import { ArchlinuxPackage, ArchPendingChange, PackageBump, PackageElfAnalysis } from '../repo-manager/repo-manager.entity';
 import { RouterHitDailyAgent } from '../router/router-hit-daily-agent.entity';
 import { RouterHitDaily } from '../router/router-hit-daily.entity';
 import { RouterHit } from '../router/router-hit.entity';
@@ -55,6 +55,7 @@ import { type DataSourceOptions } from 'typeorm';
 import { AddBrokenFixability1792001573016 } from '../migrations/1792001573016-AddBrokenFixability';
 import { AddArchPackageBump1791900000000 } from '../migrations/1791900000000-AddArchPackageBump';
 import { AddBuildLogContent1792924678889 } from '../migrations/1792924678889-AddBuildLogContent';
+import { AddArchPendingChange1798056000000 } from '../migrations/1798056000000-AddArchPendingChange';
 
 export const dataSourceOptions: DataSourceOptions = {
   ...pgConnectionOptions,
@@ -70,6 +71,7 @@ export const dataSourceOptions: DataSourceOptions = {
     RouterHitDaily,
     RouterHitDailyAgent,
     ArchlinuxPackage,
+    ArchPendingChange,
     PackageBump,
     PackageElfAnalysis,
     MrAction,
@@ -123,6 +125,7 @@ export const dataSourceOptions: DataSourceOptions = {
     AddBrokenFixability1792001573016,
     AddArchPackageBump1791900000000,
     AddBuildLogContent1792924678889,
+    AddArchPendingChange1798056000000,
   ],
   migrationsRun: true,
   cache: true,

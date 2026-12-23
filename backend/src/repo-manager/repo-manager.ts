@@ -16,7 +16,7 @@ import type {
 } from '../interfaces/repo-manager';
 import { BumpType, TriggerType } from '../interfaces/repo-manager';
 import { downloadWithRetry } from '../utils/download';
-import { ArchMirrorService } from './arch-mirror.service';
+import { ArchMirrorService, type PendingChanges } from './arch-mirror.service';
 import { BumpService } from './bump';
 import { ChaoticIndexService } from './chaotic-index.service';
 import { ArchlinuxPackage } from './repo-manager.entity';
@@ -39,7 +39,7 @@ function isUnscannedChangeExpired(pkg: ArchlinuxPackage, now: Date): boolean {
 }
 
 export class RepoManager {
-  changedArchPackages: ArchlinuxPackage[] = [];
+  pendingChanges: PendingChanges = new Map();
   status: RepoStatus = RepoStatus.INACTIVE;
   private deploymentQueue: Promise<unknown> = Promise.resolve();
 
@@ -56,6 +56,11 @@ export class RepoManager {
     @InjectPinoLogger(RepoManager.name) private readonly pino: PinoLogger,
   ) {
     this.pino.info('RepoManager initialized');
+  }
+
+  get changedArchPackages(): ArchlinuxPackage[] {
+    const byId = new Map([...this.pendingChanges.values()].flat().map((pkg) => [pkg.id, pkg]));
+    return [...byId.values()];
   }
 
   /**
@@ -79,14 +84,13 @@ export class RepoManager {
         reader,
         pkgbaseDirs,
         repo,
-        this.changedArchPackages,
+        this.pendingChanges.get(repo.id) ?? [],
         this.settings,
       );
       if (needsRebuild.length === 0) return { repo: repo.name, bumped: [], origin: TriggerType.ARCH };
 
       const notYetBumped = await this.bump.dropAlreadyBumpedForArch(needsRebuild);
       const bumpedPackages: PackageBumpEntry[] = await this.bump.bumpAndPush(notYetBumped, reader, repo);
-
       return {
         repo: repo.name,
         bumped: bumpedPackages,
@@ -97,8 +101,8 @@ export class RepoManager {
     }
   }
 
-  async pullArchlinuxPackages(): Promise<void> {
-    this.changedArchPackages = await this.archMirror.pullChangedArchPackages(this.settings);
+  async pullArchlinuxPackages(repos: Repo[]): Promise<void> {
+    this.pendingChanges = await this.archMirror.pullChangedArchPackages(this.settings, repos);
   }
 
   async scanChangedArchPackages(): Promise<void> {
@@ -109,15 +113,16 @@ export class RepoManager {
    * A change without a current analysis would look unchanged, so it waits for a scan. After UNSCANNED_CHANGE_MAX_AGE_MS it is released, so that a package that never scans is not downloaded on every run.
    */
   async selectScannedChanges(now = new Date()): Promise<void> {
-    const scanned = await this.archMirror.withCurrentAnalysis(this.changedArchPackages);
-    const unscanned = this.changedArchPackages.filter((pkg) => !scanned.includes(pkg));
+    const changed = this.changedArchPackages;
+    const scanned = new Set((await this.archMirror.withCurrentAnalysis(changed)).map((pkg) => pkg.id));
+    const unscanned = changed.filter((pkg) => !scanned.has(pkg.id));
     const expired = unscanned.filter((pkg) => isUnscannedChangeExpired(pkg, now));
     if (expired.length > 0) {
       this.pino.error(
         { pkgnames: expired.map((pkg) => pkg.pkgname) },
         'Changed Arch packages never got an analysis, releasing them without rebuild triggers',
       );
-      await this.archMirror.clearTriggersPending(expired);
+      await this.archMirror.clearPendingChanges(expired);
     }
 
     const waiting = unscanned.length - expired.length;
@@ -125,14 +130,19 @@ export class RepoManager {
       this.pino.warn({ unscanned: waiting }, 'Changed Arch packages without analysis stay pending');
     }
 
-    this.changedArchPackages = scanned;
+    for (const [repoId, packages] of this.pendingChanges) {
+      this.pendingChanges.set(
+        repoId,
+        packages.filter((pkg) => scanned.has(pkg.id)),
+      );
+    }
   }
 
-  async markChangesProcessed(): Promise<void> {
-    await this.archMirror.clearTriggersPending(this.changedArchPackages);
+  async markChangesProcessed(repo: Repo): Promise<void> {
+    await this.archMirror.clearPendingChanges(this.pendingChanges.get(repo.id) ?? [], repo);
   }
 
-  async indexArchMirror(): Promise<IndexResult> {
+  async indexArchMirror(repos: Repo[]): Promise<IndexResult> {
     if (this.status === RepoStatus.ACTIVE) {
       this.pino.warn('RepoManager is already active, skipping full Arch mirror index');
       return { scanned: 0, skipped: 0, failed: 0 };
@@ -140,7 +150,7 @@ export class RepoManager {
 
     this.status = RepoStatus.ACTIVE;
     try {
-      return await this.archMirror.indexArchMirror(this.settings);
+      return await this.archMirror.indexArchMirror(this.settings, repos);
     } finally {
       this.status = RepoStatus.INACTIVE;
     }
@@ -156,7 +166,6 @@ export class RepoManager {
 
   async hasMissedBreaks(): Promise<boolean> {
     const uncovered = await this.triggers.countUncoveredMissedBreaks();
-
     return uncovered > 0;
   }
 
@@ -226,7 +235,6 @@ export class RepoManager {
         1,
         options,
       );
-
       for (const { reason } of report.failed) {
         this.pino.error({ pkgname: pkg.pkgname, filename, reason }, 'Built package failed to scan');
       }
@@ -247,6 +255,7 @@ export class RepoManager {
   private serializeDeploymentWork<T>(work: () => Promise<T>): Promise<T> {
     const result = this.deploymentQueue.then(work);
     this.deploymentQueue = result.catch(() => undefined);
+
     return result;
   }
 
@@ -263,7 +272,6 @@ export class RepoManager {
       where: { isActive: true },
       relations: { repo: true },
     });
-
     const deployedOutputs = deployedOutputsOf(pkgbase, repo, activePackages);
     if (this.settings.signalScanEnabled) {
       for (const output of deployedOutputs) {
@@ -332,7 +340,6 @@ export class RepoManager {
           repo,
           pkgInDb: outputs.find((pkg) => pkg.pkgname === pkgbaseDir),
         });
-
         const entry = this.deploymentEntry(outputs, detected, pkgConfig, pkgbaseDir);
         if (entry) {
           needsRebuild.push(entry);

@@ -68,6 +68,7 @@ function buildRepoManager(stubs: Partial<StartRunStubs> = {}): {
     stubs.bump ?? bump,
     pinoStub,
   );
+
   return { repoManager, checkRebuildTriggers };
 }
 
@@ -111,33 +112,36 @@ describe('RepoManager.selectScannedChanges', () => {
     const scanned = archPkg(1, 0);
     const recent = archPkg(2, 0);
     const expired = archPkg(3, UNSCANNED_CHANGE_MAX_AGE_MS);
-    const clearTriggersPending = vi.fn(async () => undefined);
+    const clearPendingChanges = vi.fn(async () => undefined);
     const archMirror = {
       withCurrentAnalysis: vi.fn(async () => [scanned]),
-      clearTriggersPending,
+      clearPendingChanges,
     } as unknown as ArchMirrorService;
     const { repoManager } = buildRepoManager({ archMirror });
-    repoManager.changedArchPackages = [scanned, recent, expired];
+    repoManager.pendingChanges = new Map([
+      [1, [scanned, recent, expired]],
+      [2, [recent]],
+    ]);
 
     await repoManager.selectScannedChanges(NOW);
 
-    expect(repoManager.changedArchPackages).toEqual([scanned]);
-    expect(clearTriggersPending).toHaveBeenCalledWith([expired]);
+    expect([...repoManager.pendingChanges.values()]).toEqual([[scanned], []]);
+    expect(clearPendingChanges).toHaveBeenCalledWith([expired]);
   });
 
   it('does not release anything while every unscanned change is recent', async () => {
-    const clearTriggersPending = vi.fn(async () => undefined);
+    const clearPendingChanges = vi.fn(async () => undefined);
     const archMirror = {
       withCurrentAnalysis: vi.fn(async () => []),
-      clearTriggersPending,
+      clearPendingChanges,
     } as unknown as ArchMirrorService;
     const { repoManager } = buildRepoManager({ archMirror });
-    repoManager.changedArchPackages = [archPkg(1, 0)];
+    repoManager.pendingChanges = new Map([[1, [archPkg(1, 0)]]]);
 
     await repoManager.selectScannedChanges(NOW);
 
     expect(repoManager.changedArchPackages).toEqual([]);
-    expect(clearTriggersPending).not.toHaveBeenCalled();
+    expect(clearPendingChanges).not.toHaveBeenCalled();
   });
 });
 
@@ -164,6 +168,7 @@ describe('RepoManager.checkPackageDepsAfterDeployment', () => {
           dispose: vi.fn(async () => undefined),
         };
         readers.set(repo.name, reader);
+
         return reader;
       }),
     };
@@ -197,6 +202,7 @@ describe('RepoManager.checkPackageDepsAfterDeployment', () => {
       bump,
       pinoStub,
     );
+
     return { repoManager, triggers, bump, readerFactory };
   }
 
@@ -261,6 +267,7 @@ describe('RepoManager.checkPackageDepsAfterDeployment', () => {
       ],
       bumpAndPush: async (needsRebuild, reader, repo) => {
         if (repo.name === 'chaotic-aur') throw new Error('push rejected');
+
         return needsRebuild;
       },
     });
@@ -283,7 +290,9 @@ describe('RepoManager.checkPackageDepsAfterDeployment', () => {
         if (order.length === 1) {
           await new Promise<void>((resolve) => (releaseFirst = resolve));
         }
+
         order.push('end');
+
         return needsRebuild;
       },
     });

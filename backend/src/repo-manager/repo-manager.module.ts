@@ -5,7 +5,7 @@ import { ArchMirrorService } from './arch-mirror.service';
 import { BumpService } from './bump';
 import { ChaoticIndexService } from './chaotic-index.service';
 import { RepoManagerController } from './repo-manager.controller';
-import { ArchlinuxPackage, PackageBump, PackageElfAnalysis } from './repo-manager.entity';
+import { ArchlinuxPackage, ArchPendingChange, PackageBump, PackageElfAnalysis } from './repo-manager.entity';
 import { RepoManagerService } from './repo-manager.service';
 import { GitlabRepoReaderFactory, GitlabRepoWriter, REPO_READER_FACTORY, REPO_WRITER } from './repo-rw';
 import { SignalComputeClient } from './compute/signal-compute.client';
@@ -22,7 +22,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
     forwardRef(() => BuilderModule),
     ConfigModule.forFeature(repoManagerConfig),
     HttpModule,
-    TypeOrmModule.forFeature([ArchlinuxPackage, PackageBump, PackageElfAnalysis, Package, Repo]),
+    TypeOrmModule.forFeature([ArchlinuxPackage, ArchPendingChange, PackageBump, PackageElfAnalysis, Package, Repo]),
   ],
   providers: [
     RepoManagerService,

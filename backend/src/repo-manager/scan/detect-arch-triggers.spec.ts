@@ -1,9 +1,10 @@
+import { In } from 'typeorm';
 import { describe, expect, it, vi } from 'vitest';
 import { Package } from '../../builder/builder.entity';
 import { BumpType, TriggerType } from '../../interfaces/repo-manager';
 import { ArchlinuxPackage, PackageElfAnalysis } from '../repo-manager.entity';
 import { createMockRepository } from '../test/mock-repository';
-import { TriggerDetector } from './trigger-detector';
+import { type DetectedTriggerDto, TriggerDetector } from './trigger-detector';
 
 const REPO_ID = 1;
 const logger = { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -68,6 +69,15 @@ function createDetector(seed: {
   return new TriggerDetector(analyses, archPackages, packages, logger);
 }
 
+async function detect(
+  detector: TriggerDetector,
+  changedIds: number[],
+  strictPluginOwners?: string[],
+): Promise<Map<string, DetectedTriggerDto>> {
+  const changed = await detector['archlinuxPackageRepository'].find({ where: { id: In(changedIds) } });
+  return detector.detectArchTriggers(REPO_ID, changed, strictPluginOwners);
+}
+
 describe('TriggerDetector.detectArchTriggers', () => {
   it('keys a broken split output by its PKGBUILD directory', async () => {
     const detector = createDetector({
@@ -90,7 +100,7 @@ describe('TriggerDetector.detectArchTriggers', () => {
       ],
     });
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [30]);
+    const detected = await detect(detector, [30]);
 
     expect([...detected.keys()]).toEqual(['mesa-tkg-git']);
     expect(detected.get('mesa-tkg-git')).toMatchObject({
@@ -121,7 +131,7 @@ describe('TriggerDetector.detectArchTriggers', () => {
       ],
     });
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [31]);
+    const detected = await detect(detector, [31]);
 
     expect(detected.has('insync')).toBe(false);
   });
@@ -139,7 +149,7 @@ describe('TriggerDetector.detectArchTriggers', () => {
       ],
     });
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [32]);
+    const detected = await detect(detector, [32]);
 
     expect(detected.get('foo-viewer')).toMatchObject({ ownerId: 32 });
   });
@@ -167,7 +177,7 @@ describe('TriggerDetector.detectArchTriggers', () => {
     }
 
     it('gets a rebuild without a pending change, blamed on the runtime package', async () => {
-      const detected = await createDetector(missedBreakSeed([])).detectArchTriggers(REPO_ID, []);
+      const detected = await detect(createDetector(missedBreakSeed([])), []);
 
       expect(detected.get('python-tool')).toMatchObject({
         bumpType: BumpType.BROKEN_DEPS,
@@ -179,14 +189,14 @@ describe('TriggerDetector.detectArchTriggers', () => {
     it('gets no rebuild when a bump since the break covers it', async () => {
       const bumped = createDetector(missedBreakSeed([{ pkgId: 14, timestamp: new Date('2026-09-11T00:00:00Z') }]));
 
-      expect((await bumped.detectArchTriggers(REPO_ID, [])).size).toBe(0);
+      expect((await detect(bumped, [])).size).toBe(0);
     });
 
     it('gets no rebuild when it was broken as built', async () => {
       const seed = missedBreakSeed([]);
       seed.analyses[0].brokenSince = seed.analyses[0].scannedAt;
 
-      expect((await createDetector(seed).detectArchTriggers(REPO_ID, [])).size).toBe(0);
+      expect((await detect(createDetector(seed), [])).size).toBe(0);
     });
 
     it.each([
@@ -197,7 +207,7 @@ describe('TriggerDetector.detectArchTriggers', () => {
       const seed = missedBreakSeed(Array.from({ length: rebuilds }, () => bump));
       seed.analyses[0].brokenSince = seed.analyses[0].scannedAt;
 
-      expect((await createDetector(seed).detectArchTriggers(REPO_ID, [])).size).toBe(detected);
+      expect((await detect(createDetector(seed), [])).size).toBe(detected);
     });
 
     it('gets a rebuild when the last bump had other reasons', async () => {
@@ -205,14 +215,52 @@ describe('TriggerDetector.detectArchTriggers', () => {
         { pkgId: 14, timestamp: new Date('2026-08-31T00:00:00Z'), details: ['missing soname libfoo.so.1'] },
       ]);
 
-      expect((await createDetector(seed).detectArchTriggers(REPO_ID, [])).size).toBe(1);
+      expect((await detect(createDetector(seed), [])).size).toBe(1);
     });
 
     it('gets a rebuild when the release was scanned before the bump with the same reasons', async () => {
       const seed = missedBreakSeed([{ pkgId: 14, timestamp: new Date('2026-09-02T00:00:00Z'), details: reasons }]);
 
-      expect((await createDetector(seed).detectArchTriggers(REPO_ID, [])).size).toBe(1);
+      expect((await detect(createDetector(seed), [])).size).toBe(1);
     });
+  });
+
+  it('loads the soname providers once for all missed breaks', async () => {
+    const ids = [21, 22, 23];
+    const detector = createDetector({
+      arch: [archPkg({ id: 1, pkgname: 'python', version: '3.13.1', pkgrel: 1 })],
+      chaotic: ids.map((id) => chaoticPkg({ id, pkgname: `python-tool-${id}` })),
+      analyses: ids.map((pkgId) =>
+        analysis({
+          pkgId,
+          files: ['usr/lib/python3.12/site-packages/tool/__init__.py'],
+          broken: true,
+          brokenSince: new Date('2026-09-10T00:00:00Z'),
+        }),
+      ),
+    });
+    const find = vi.spyOn(detector['elfAnalysisRepository'], 'find');
+
+    expect((await detect(detector, [])).size).toBe(ids.length);
+    expect(find.mock.calls.filter(([options]) => !options?.where)).toHaveLength(1);
+  });
+
+  it('loads the symbol tables of many changed packages in batches', async () => {
+    const ids = Array.from({ length: 60 }, (unused, index) => 100 + index);
+    const versions = ['1.0-1', '2.0-1'];
+    const detector = createDetector({
+      arch: ids.map((id) => archPkg({ id, pkgname: `lib-${id}`, version: '2.0', pkgrel: 1, previousVersion: '1.0-1' })),
+      chaotic: [],
+      analyses: ids.flatMap((pkgId) => versions.map((version) => analysis({ pkgType: '0', pkgId, version }))),
+    });
+    const find = vi.spyOn(detector['elfAnalysisRepository'], 'find');
+
+    await detect(detector, ids);
+
+    const symbolLoads = find.mock.calls.flatMap(([options]) =>
+      options?.select && 'exportedSymbols' in options.select ? [options.where] : [],
+    );
+    expect(symbolLoads.map((where) => (Array.isArray(where) ? where.length : 0))).toEqual([50, 50, 20]);
   });
 
   it('blames a pkgrel-only Arch rebuild that dropped the Haskell soname a consumer links', async () => {
@@ -242,7 +290,7 @@ describe('TriggerDetector.detectArchTriggers', () => {
       ],
     });
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [40]);
+    const detected = await detect(detector, [40]);
 
     expect(detected.get('bluespec-git')).toMatchObject({ bumpType: BumpType.BROKEN_DEPS, ownerId: 40 });
   });
@@ -268,7 +316,7 @@ describe('TriggerDetector.detectArchTriggers', () => {
       ],
     });
 
-    const detected = await detector.detectArchTriggers(REPO_ID, []);
+    const detected = await detect(detector, []);
 
     expect(detected.get('bluespec-git')).toMatchObject({ bumpType: BumpType.BROKEN_DEPS, ownerId: 41 });
   });
@@ -289,7 +337,7 @@ describe('TriggerDetector.detectArchTriggers with strict plugin owners', () => {
   it('bumps a plugin of a strict owner on a pkgver change without an ABI break', async () => {
     const detector = createDetector(kwinSeed({ previousVersion: '6.5.1-1', version: '6.5.2', pkgrel: 1 }));
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [KWIN_ID], STRICT_OWNERS);
+    const detected = await detect(detector, [KWIN_ID], STRICT_OWNERS);
 
     expect(detected.get('kwin-effects-kinetic')).toEqual({
       bumpType: BumpType.PLUGIN,
@@ -303,7 +351,7 @@ describe('TriggerDetector.detectArchTriggers with strict plugin owners', () => {
   it('bumps a plugin of a strict owner on a pkgrel-only change', async () => {
     const detector = createDetector(kwinSeed({ previousVersion: '6.5.2-1', version: '6.5.2', pkgrel: 2 }));
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [KWIN_ID], STRICT_OWNERS);
+    const detected = await detect(detector, [KWIN_ID], STRICT_OWNERS);
 
     expect(detected.get('kwin-effects-kinetic')).toMatchObject({ bumpType: BumpType.PLUGIN, ownerId: KWIN_ID });
   });
@@ -311,7 +359,7 @@ describe('TriggerDetector.detectArchTriggers with strict plugin owners', () => {
   it('does not bump when the owner is not in the strict list', async () => {
     const detector = createDetector(kwinSeed({ previousVersion: '6.5.1-1', version: '6.5.2', pkgrel: 1 }));
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [KWIN_ID], []);
+    const detected = await detect(detector, [KWIN_ID], []);
 
     expect(detected.size).toBe(0);
   });
@@ -319,7 +367,7 @@ describe('TriggerDetector.detectArchTriggers with strict plugin owners', () => {
   it('does not bump a package that is not a plugin of the strict owner', async () => {
     const detector = createDetector(kwinSeed({ previousVersion: '6.5.1-1', version: '6.5.2', pkgrel: 1 }, []));
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [KWIN_ID], STRICT_OWNERS);
+    const detected = await detect(detector, [KWIN_ID], STRICT_OWNERS);
 
     expect(detected.size).toBe(0);
   });
@@ -327,7 +375,7 @@ describe('TriggerDetector.detectArchTriggers with strict plugin owners', () => {
   it('does not bump for a strict owner without a previous version', async () => {
     const detector = createDetector(kwinSeed({ previousVersion: null, version: '6.5.2', pkgrel: 1 }));
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [KWIN_ID], STRICT_OWNERS);
+    const detected = await detect(detector, [KWIN_ID], STRICT_OWNERS);
 
     expect(detected.size).toBe(0);
   });
@@ -364,7 +412,7 @@ describe('TriggerDetector.detectArchTriggers with private API users', () => {
       qtSeed({ previousVersion: '6.11.1-1', version: '6.11.2', pkgrel: 1 }, ['Qt_6', 'Qt_6_PRIVATE_API']),
     );
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [QT_ID]);
+    const detected = await detect(detector, [QT_ID]);
 
     expect(detected.get('qt6ct-kde')).toEqual({
       bumpType: BumpType.PLUGIN,
@@ -380,7 +428,7 @@ describe('TriggerDetector.detectArchTriggers with private API users', () => {
       qtSeed({ previousVersion: '6.11.2-1', version: '6.11.2', pkgrel: 2 }, ['Qt_6_PRIVATE_API']),
     );
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [QT_ID]);
+    const detected = await detect(detector, [QT_ID]);
 
     expect(detected.get('qt6ct-kde')).toMatchObject({ bumpType: BumpType.PLUGIN, ownerId: QT_ID });
   });
@@ -390,7 +438,7 @@ describe('TriggerDetector.detectArchTriggers with private API users', () => {
       qtSeed({ previousVersion: '6.11.1-1', version: '6.11.2', pkgrel: 1 }, ['Qt_6', 'Qt_6.11']),
     );
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [QT_ID]);
+    const detected = await detect(detector, [QT_ID]);
 
     expect(detected.size).toBe(0);
   });
@@ -400,7 +448,7 @@ describe('TriggerDetector.detectArchTriggers with private API users', () => {
       qtSeed({ previousVersion: null, version: '6.11.2', pkgrel: 1 }, ['Qt_6_PRIVATE_API']),
     );
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [QT_ID]);
+    const detected = await detect(detector, [QT_ID]);
 
     expect(detected.size).toBe(0);
   });
@@ -410,7 +458,7 @@ describe('TriggerDetector.detectArchTriggers with private API users', () => {
       qtSeed({ previousVersion: '6.11.1-1', version: '6.11.2', pkgrel: 1 }, ['Qt_6_PRIVATE_API'], [QT_GUI]),
     );
 
-    const detected = await detector.detectArchTriggers(REPO_ID, [QT_ID]);
+    const detected = await detect(detector, [QT_ID]);
 
     expect(detected.size).toBe(0);
   });

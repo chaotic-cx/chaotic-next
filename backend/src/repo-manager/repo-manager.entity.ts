@@ -1,4 +1,4 @@
-import { Package } from '../builder/builder.entity';
+import { Package, Repo } from '../builder/builder.entity';
 import { BumpType, TriggerType } from '../interfaces/repo-manager';
 import {
   type BrokenIssue,
@@ -13,7 +13,9 @@ import {
   Entity,
   In,
   Index,
+  JoinColumn,
   ManyToOne,
+  PrimaryColumn,
   PrimaryGeneratedColumn,
   Repository,
   Unique,
@@ -61,12 +63,33 @@ export class ArchlinuxPackage {
   @ApiProperty({ description: 'When the package vanished from the Arch sync DBs, null while active' })
   @Column({ type: 'timestamp', nullable: true })
   deactivatedAt!: Date | null;
+}
 
-  @ApiProperty({
-    description: 'True while the change from previousVersion to version has not run through every rebuild trigger',
-  })
-  @Column({ type: 'boolean', default: false })
-  triggersPending!: boolean;
+/**
+ * An Arch change that did not run through the rebuild triggers of a repo yet.
+ */
+@Entity('arch_pending_change')
+export class ArchPendingChange {
+  @PrimaryColumn({ type: 'int', primaryKeyConstraintName: 'PK_arch_pending_change' })
+  archPkgId!: number;
+
+  @PrimaryColumn({ type: 'int', primaryKeyConstraintName: 'PK_arch_pending_change' })
+  @Index('IDX_arch_pending_change_repoId')
+  repoId!: number;
+
+  /**
+   * The last release that the repo processed. A later change of the package keeps it.
+   */
+  @Column({ type: 'varchar', nullable: true })
+  previousVersion!: string | null;
+
+  @ManyToOne(() => ArchlinuxPackage, { onDelete: 'CASCADE' })
+  @JoinColumn({ name: 'archPkgId', foreignKeyConstraintName: 'FK_arch_pending_change_archPkg' })
+  archPkg?: ArchlinuxPackage;
+
+  @ManyToOne(() => Repo, { onDelete: 'CASCADE' })
+  @JoinColumn({ name: 'repoId', foreignKeyConstraintName: 'FK_arch_pending_change_repo' })
+  repo?: Repo;
 }
 
 /**
@@ -226,10 +249,12 @@ export async function bulkGetOrCreateArch(
   for (const row of await connection.find({ where: { pkgname: In(unique) } })) {
     byName.set(row.pkgname, row);
   }
+
   const missing = unique.filter((n) => !byName.has(n));
   if (missing.length > 0) {
     const created = await connection.save(missing.map((name) => ({ pkgname: name }) as DeepPartial<ArchlinuxPackage>));
     for (const row of Array.isArray(created) ? created : [created]) byName.set(row.pkgname, row);
   }
+
   return byName;
 }

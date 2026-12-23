@@ -9,7 +9,7 @@ import {
   type ScannedPackage,
   SignalIndex,
 } from '../scan/signal-index';
-import { type DetectedTriggerDto, TriggerDetector } from '../scan/trigger-detector';
+import { type ArchChange, type DetectedTriggerDto, TriggerDetector } from '../scan/trigger-detector';
 import { type ComputeLogger } from './compute-logger';
 
 export interface ComputeRepositories {
@@ -27,7 +27,7 @@ export interface ComputeOps {
   invalidateDirectoryIndex(args: Record<string, never>): Promise<void>;
   detectArchTriggers(args: {
     repoId: number;
-    changedIds: number[];
+    changes: ArchChange[];
     strictPluginOwners: string[];
   }): Promise<Map<string, DetectedTriggerDto>>;
   deploymentTriggers(args: { deployedIds: number[]; consumerIds: number[] }): Promise<Map<number, DetectedTriggerDto>>;
@@ -49,8 +49,8 @@ export function createComputeOps(repos: ComputeRepositories, logger: ComputeLogg
     refreshAfterImport: ({ analyses }) => index.refreshAfterImport(analyses),
     recomputePluginOfPkgType: ({ pkgType }) => index.recomputePluginOfPkgType(pkgType),
     invalidateDirectoryIndex: async () => index.invalidateDirectoryIndex(),
-    detectArchTriggers: ({ repoId, changedIds, strictPluginOwners }) =>
-      detector.detectArchTriggers(repoId, changedIds, strictPluginOwners),
+    detectArchTriggers: ({ repoId, changes, strictPluginOwners }) =>
+      detector.detectArchTriggers(repoId, changes, strictPluginOwners),
     deploymentTriggers: ({ deployedIds, consumerIds }) => detector.deploymentTriggers(deployedIds, consumerIds),
     countUncoveredMissedBreaks: () => detector.countUncoveredMissedBreaks(),
     rebuildCoverage: () => detector.rebuildCoverage(),
