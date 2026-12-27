@@ -285,6 +285,8 @@
     "buildClassAdjust": {
       "adjustedSummary": "Build class adjusted",
       "unchangedSummary": "Build class unchanged",
+      "deferredSummary": "Build class change deferred",
+      "deferredDetail": "The build class change of {{pkgbase}} is committed after the scheduled pipeline completes.",
       "adjustedDetail": "Adjusted build class of {{pkgbase}} to {{buildClass}}.",
       "unchangedDetail": "{{pkgbase}} already matches its suggested class ({{buildClass}}).",
       "error": "Could not adjust the build class of {{pkgname}}."

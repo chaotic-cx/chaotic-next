@@ -6,6 +6,7 @@ const pinoStub = {
   error: () => undefined,
   debug: () => undefined,
 } as unknown as PinoLogger;
+import { Subject } from 'rxjs';
 import { describe, expect, it, vi } from 'vitest';
 import { GitlabPipelineService } from '../gitlab/gitlab-pipeline.service';
 import { BuildClassSuggesterService } from './build-class-suggester.service';
@@ -27,13 +28,15 @@ function makeService(options?: {
   packages?: Package[];
   configText?: string | null;
   suggestions?: Awaited<ReturnType<BuildClassSuggesterService['suggestForPackages']>>;
-  commitCiConfig?: ReturnType<typeof vi.fn>;
+  commitCiConfigs?: ReturnType<typeof vi.fn>;
 }): {
   service: BuildClassSyncService;
   saveMock: ReturnType<typeof vi.fn>;
   suggestMock: ReturnType<typeof vi.fn>;
   fetchCiConfigMock: ReturnType<typeof vi.fn>;
-  commitCiConfigMock: ReturnType<typeof vi.fn>;
+  commitMock: ReturnType<typeof vi.fn>;
+  pipelineRunningMock: ReturnType<typeof vi.fn>;
+  pipelineUpdated: Subject<void>;
 } {
   const packages = options?.packages ?? [];
   const findMock = vi.fn().mockResolvedValue(packages);
@@ -42,7 +45,10 @@ function makeService(options?: {
   fetchCiConfigMock.mockResolvedValue(options?.configText === undefined ? '' : options.configText);
   const suggestMock = vi.fn();
   suggestMock.mockResolvedValue(options?.suggestions ?? []);
-  const commitCiConfigMock = options?.commitCiConfig ?? vi.fn().mockResolvedValue(true);
+  const commitMock = options?.commitCiConfigs ?? vi.fn().mockResolvedValue(true);
+
+  const pipelineRunningMock = vi.fn().mockResolvedValue(false);
+  const pipelineUpdated = new Subject<void>();
 
   const repository = {
     find: findMock,
@@ -51,7 +57,9 @@ function makeService(options?: {
   } as never;
   const gitlab = {
     fetchCiConfig: fetchCiConfigMock,
-    commitCiConfig: commitCiConfigMock,
+    commitCiConfigs: commitMock,
+    isScheduledPipelineRunning: pipelineRunningMock,
+    pipelineUpdated$: pipelineUpdated,
   } as unknown as GitlabPipelineService;
   const suggester = { suggestForPackages: suggestMock } as unknown as BuildClassSuggesterService;
 
@@ -60,7 +68,9 @@ function makeService(options?: {
     saveMock,
     suggestMock,
     fetchCiConfigMock,
-    commitCiConfigMock,
+    commitMock,
+    pipelineRunningMock,
+    pipelineUpdated,
   };
 }
 
@@ -146,7 +156,7 @@ describe('BuildClassSyncService', () => {
 
   it('commits an even class when resource usage suggests a different class', async () => {
     const pkg = makePackage({ buildClass: 8 });
-    const { service, commitCiConfigMock, saveMock } = makeService({
+    const { service, commitMock, saveMock } = makeService({
       packages: [pkg],
       configText: 'CI_PKGBUILD_SOURCE=aur\nBUILDER_CLASS=8\n',
       suggestions: [{ pkgname: 'paru', suggestedBuildClass: 4, samples: 12, averages: {} as never }],
@@ -154,10 +164,9 @@ describe('BuildClassSyncService', () => {
 
     await service.syncFromDeployment('chaotic-aur', ['paru']);
 
-    expect(commitCiConfigMock).toHaveBeenCalledWith(
+    expect(commitMock).toHaveBeenCalledWith(
       'chaotic-aur',
-      'paru',
-      'CI_PKGBUILD_SOURCE=aur\nBUILDER_CLASS=4\n',
+      [{ action: 'update', pkgbase: 'paru', configText: 'CI_PKGBUILD_SOURCE=aur\nBUILDER_CLASS=4\n' }],
       expect.stringContaining('Automatic adjustment from 8 to 4'),
     );
     expect(pkg.buildClass).toBe(4);
@@ -166,7 +175,7 @@ describe('BuildClassSyncService', () => {
 
   it('snaps an odd suggestion down to the nearest even class', async () => {
     const pkg = makePackage({ buildClass: 2 });
-    const { service, commitCiConfigMock } = makeService({
+    const { service, commitMock } = makeService({
       packages: [pkg],
       configText: 'BUILDER_CLASS=2\n',
       suggestions: [{ pkgname: 'paru', suggestedBuildClass: 9, samples: 5, averages: {} as never }],
@@ -174,13 +183,17 @@ describe('BuildClassSyncService', () => {
 
     await service.syncFromDeployment('chaotic-aur', ['paru']);
 
-    expect(commitCiConfigMock).toHaveBeenCalledWith('chaotic-aur', 'paru', 'BUILDER_CLASS=8\n', expect.any(String));
+    expect(commitMock).toHaveBeenCalledWith(
+      'chaotic-aur',
+      [{ action: 'update', pkgbase: 'paru', configText: 'BUILDER_CLASS=8\n' }],
+      expect.any(String),
+    );
     expect(pkg.buildClass).toBe(8);
   });
 
   it('leaves an odd manual class untouched', async () => {
     const pkg = makePackage({ buildClass: 9, pkgbaseName: 'paru' });
-    const { service, commitCiConfigMock, saveMock } = makeService({
+    const { service, commitMock, saveMock } = makeService({
       packages: [pkg],
       configText: 'BUILDER_CLASS=9\n',
       suggestions: [{ pkgname: 'paru', suggestedBuildClass: 4, samples: 12, averages: {} as never }],
@@ -188,14 +201,14 @@ describe('BuildClassSyncService', () => {
 
     await service.syncFromDeployment('chaotic-aur', ['paru']);
 
-    expect(commitCiConfigMock).not.toHaveBeenCalled();
+    expect(commitMock).not.toHaveBeenCalled();
     expect(pkg.buildClass).toBe(9);
     expect(saveMock).not.toHaveBeenCalled();
   });
 
   it('leaves a custom string class untouched (catbuilder stays catbuilder)', async () => {
     const pkg = makePackage({ buildClass: 'catbuilder' as unknown as number, pkgbaseName: 'paru' });
-    const { service, commitCiConfigMock, saveMock } = makeService({
+    const { service, commitMock, saveMock } = makeService({
       packages: [pkg],
       configText: 'BUILDER_CLASS=catbuilder\n',
       suggestions: [{ pkgname: 'paru', suggestedBuildClass: 4, samples: 12, averages: {} as never }],
@@ -203,7 +216,7 @@ describe('BuildClassSyncService', () => {
 
     await service.syncFromDeployment('chaotic-aur', ['paru']);
 
-    expect(commitCiConfigMock).not.toHaveBeenCalled();
+    expect(commitMock).not.toHaveBeenCalled();
     expect(pkg.buildClass).toBe('catbuilder' as unknown as number);
     expect(saveMock).not.toHaveBeenCalled();
   });
@@ -214,7 +227,7 @@ describe('BuildClassSyncService', () => {
       packages: [pkg],
       configText: 'BUILDER_CLASS=8\n',
       suggestions: [{ pkgname: 'paru', suggestedBuildClass: 4, samples: 12, averages: {} as never }],
-      commitCiConfig: vi.fn().mockResolvedValue(false),
+      commitCiConfigs: vi.fn().mockResolvedValue(false),
     });
 
     await service.syncFromDeployment('chaotic-aur', ['paru']);
@@ -225,7 +238,7 @@ describe('BuildClassSyncService', () => {
 
   it('adjusts one package and reports the outcome', async () => {
     const pkg = makePackage({ buildClass: 8, pkgbaseName: 'paru' });
-    const { service, commitCiConfigMock } = makeService({
+    const { service, commitMock } = makeService({
       packages: [pkg],
       configText: 'BUILDER_CLASS=8\n',
       suggestions: [{ pkgname: 'paru', suggestedBuildClass: 5, samples: 3, averages: {} as never }],
@@ -233,8 +246,12 @@ describe('BuildClassSyncService', () => {
 
     const result = await service.adjustPackageBuildClass('paru');
 
-    expect(result).toEqual({ pkgname: 'paru', pkgbase: 'paru', buildClass: 4, adjusted: true });
-    expect(commitCiConfigMock).toHaveBeenCalledWith('chaotic-aur', 'paru', 'BUILDER_CLASS=4\n', expect.any(String));
+    expect(result).toEqual({ pkgname: 'paru', pkgbase: 'paru', buildClass: 4, adjusted: true, deferred: false });
+    expect(commitMock).toHaveBeenCalledWith(
+      'chaotic-aur',
+      [{ action: 'update', pkgbase: 'paru', configText: 'BUILDER_CLASS=4\n' }],
+      expect.any(String),
+    );
     expect(pkg.buildClass).toBe(4);
   });
 
@@ -255,12 +272,10 @@ describe('BuildClassSyncService', () => {
       suggestions: [{ pkgname: 'paru', suggestedBuildClass: 8, samples: 12, averages: {} as never }],
     });
     await noFileRun.service.syncFromDeployment('chaotic-aur', ['paru']);
-    expect(noFileRun.commitCiConfigMock).toHaveBeenCalledWith(
+    expect(noFileRun.commitMock).toHaveBeenCalledWith(
       'chaotic-aur',
-      'paru',
-      'BUILDER_CLASS=8\n',
+      [{ action: 'create', pkgbase: 'paru', configText: 'BUILDER_CLASS=8\n' }],
       expect.any(String),
-      { action: 'create' },
     );
     expect(noFileRun.saveMock).toHaveBeenCalled();
   });
@@ -269,7 +284,7 @@ describe('BuildClassSyncService', () => {
     const noFileRun = makeService({
       packages: [makePackage({})],
       configText: null,
-      commitCiConfig: vi.fn().mockResolvedValue(false),
+      commitCiConfigs: vi.fn().mockResolvedValue(false),
     });
     await noFileRun.service.syncFromDeployment('chaotic-aur', ['paru']);
     expect(noFileRun.saveMock).not.toHaveBeenCalled();
@@ -297,5 +312,100 @@ describe('BuildClassSyncService', () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+});
+
+describe('BuildClassSyncService deferred commits', () => {
+  function makeDeferringService(options?: Parameters<typeof makeService>[0]): ReturnType<typeof makeService> {
+    const setup = makeService({
+      packages: [makePackage({ buildClass: 8, pkgbaseName: 'paru' })],
+      configText: 'BUILDER_CLASS=8\n',
+      suggestions: [{ pkgname: 'paru', suggestedBuildClass: 4, samples: 12, averages: {} as never }],
+      ...options,
+    });
+    setup.pipelineRunningMock.mockResolvedValue(true);
+
+    return setup;
+  }
+
+  it('commits nothing and keeps the stored class while a scheduled pipeline runs', async () => {
+    const { service, commitMock, saveMock, pipelineRunningMock } = makeDeferringService();
+
+    const result = await service.adjustPackageBuildClass('paru');
+    await service.processDeferredCommits();
+
+    expect(result).toEqual({ pkgname: 'paru', pkgbase: 'paru', buildClass: 8, adjusted: false, deferred: true });
+    expect(pipelineRunningMock).toHaveBeenCalledWith('chaotic-aur');
+    expect(commitMock).not.toHaveBeenCalled();
+    expect(saveMock).not.toHaveBeenCalled();
+  });
+
+  it('consolidates all queued changes into one commit when the pipeline completes', async () => {
+    const { service, commitMock, saveMock, pipelineRunningMock, pipelineUpdated } = makeDeferringService();
+    service.onModuleInit();
+    await service.syncFromDeployment('chaotic-aur', ['paru', 'yay']);
+    await service.syncFromDeployment('chaotic-aur', ['paru']);
+
+    pipelineRunningMock.mockResolvedValue(false);
+    saveMock.mockClear();
+    pipelineUpdated.next();
+
+    await vi.waitFor(() => expect(saveMock).toHaveBeenCalled());
+    expect(commitMock).toHaveBeenCalledTimes(1);
+    expect(commitMock).toHaveBeenCalledWith(
+      'chaotic-aur',
+      [
+        { action: 'update', pkgbase: 'paru', configText: 'BUILDER_CLASS=4\n' },
+        { action: 'update', pkgbase: 'yay', configText: 'BUILDER_CLASS=4\n' },
+      ],
+      expect.stringContaining('- paru: 8 to 4\n- yay: 8 to 4'),
+    );
+
+    await service.processDeferredCommits();
+    expect(commitMock).toHaveBeenCalledTimes(1);
+    service.onModuleDestroy();
+  });
+
+  it('queues later changes while earlier ones still wait for their commit', async () => {
+    const { service, commitMock, pipelineRunningMock } = makeDeferringService();
+    await service.syncFromDeployment('chaotic-aur', ['paru']);
+
+    pipelineRunningMock.mockResolvedValue(false);
+    await service.syncFromDeployment('chaotic-aur', ['yay']);
+    expect(commitMock).not.toHaveBeenCalled();
+
+    await service.processDeferredCommits();
+    expect(commitMock).toHaveBeenCalledTimes(1);
+    expect(commitMock.mock.calls[0]?.[1]).toHaveLength(2);
+  });
+
+  it('uses the config of the flush time and skips changes that became obsolete', async () => {
+    const { service, commitMock, fetchCiConfigMock, pipelineRunningMock } = makeDeferringService();
+    await service.syncFromDeployment('chaotic-aur', ['paru', 'yay', 'removed']);
+
+    pipelineRunningMock.mockResolvedValue(false);
+    const configs: Record<string, string> = { paru: 'BUILDER_CLASS=9\n', yay: 'CI_REBUILD=1\nBUILDER_CLASS=8\n' };
+    fetchCiConfigMock.mockImplementation((repoName, pkgbase) => Promise.resolve(configs[pkgbase] ?? null));
+    await service.processDeferredCommits();
+
+    expect(commitMock).toHaveBeenCalledWith(
+      'chaotic-aur',
+      [{ action: 'update', pkgbase: 'yay', configText: 'CI_REBUILD=1\nBUILDER_CLASS=4\n' }],
+      expect.any(String),
+    );
+  });
+
+  it('retries a failed deferred commit and drops it after repeated failures', async () => {
+    const { service, commitMock, pipelineRunningMock } = makeDeferringService({
+      commitCiConfigs: vi.fn().mockResolvedValue(false),
+    });
+    await service.syncFromDeployment('chaotic-aur', ['paru']);
+
+    pipelineRunningMock.mockResolvedValue(false);
+    for (let run = 0; run < 7; run++) {
+      await service.processDeferredCommits();
+    }
+
+    expect(commitMock).toHaveBeenCalledTimes(5);
   });
 });

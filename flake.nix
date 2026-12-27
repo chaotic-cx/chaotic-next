@@ -93,7 +93,7 @@
                 "pnpm-lock.yaml"
               ];
             };
-            commitizen.enable = true;
+            convco.enable = true;
             detect-private-keys.enable = true;
             eslint = {
               enable = true;

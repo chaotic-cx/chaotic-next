@@ -179,6 +179,7 @@ export const adjustBuildClassResponseSchema = z.object({
     .max(BUILD_CLASS_MAX)
     .describe('Effective build class after the adjustment'),
   adjusted: z.boolean().describe('True when the .CI/config was changed'),
+  deferred: z.boolean().describe('True when the change waits for a running scheduled pipeline'),
 });
 export type AdjustBuildClassResponse = z.infer<typeof adjustBuildClassResponseSchema>;
 

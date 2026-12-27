@@ -274,6 +274,15 @@ describe('GitlabPipelineService.isScheduledPipelineRunning', () => {
     expect(jobsAll).toHaveBeenCalledWith('test-project-id', { pipelineId: 2 });
   });
 
+  it('checks the GitLab project of the given repo', async () => {
+    const pipelinesAll = vi.fn().mockResolvedValue([]);
+    const { service, apiService } = createService({ Pipelines: { all: pipelinesAll } });
+    vi.spyOn(apiService, 'getRepoGitlabProjectId').mockResolvedValue('other-project-id');
+
+    await expect(service.isScheduledPipelineRunning('garuda')).resolves.toBe(false);
+    expect(pipelinesAll).toHaveBeenCalledWith('other-project-id', { scope: 'running', perPage: 100 });
+  });
+
   it('returns false when only external build stages keep the scheduled pipeline running', async () => {
     const { service } = createService({
       Pipelines: { all: vi.fn().mockResolvedValue([{ id: 2, source: 'schedule', status: 'running' }]) },

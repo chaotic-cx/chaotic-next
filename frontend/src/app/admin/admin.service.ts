@@ -811,6 +811,14 @@ export class AdminService {
 
   private reportBuildClassAdjustment(result: AdjustBuildClassResponse): void {
     const params = { pkgbase: result.pkgbase, buildClass: result.buildClass };
+    if (result.deferred) {
+      this.messageToastService.success(
+        this.transloco.translate('admin.service.buildClassAdjust.deferredSummary'),
+        this.transloco.translate('admin.service.buildClassAdjust.deferredDetail', params),
+      );
+      return;
+    }
+
     if (result.adjusted) {
       this.messageToastService.success(
         this.transloco.translate('admin.service.buildClassAdjust.adjustedSummary'),

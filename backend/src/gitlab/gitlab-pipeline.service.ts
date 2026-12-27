@@ -11,6 +11,7 @@ import { type Cache, CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Inject, Injectable, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
+import { Subject } from 'rxjs';
 import { IsNull, Repository } from 'typeorm';
 import { Repo } from '../builder/builder.entity';
 import { EventService } from '../events/event.service';
@@ -27,11 +28,19 @@ const PIPELINE_SCHEDULES_CACHE_TTL_MS = 5 * 60_000;
 const MAX_CACHED_PIPELINES = 40;
 const GITLAB_API_TIMEOUT_MS = 10_000;
 
+export interface CiConfigChange {
+  action: 'create' | 'update';
+  pkgbase: string;
+  configText: string;
+}
+
 @Injectable()
 export class GitlabPipelineService implements OnModuleInit {
   private readonly pipelineMap = new Map<number, PipelineSchema>();
   private readonly statusMap = new Map<number, ExternalCommitStatus[]>();
   private readonly unlinkedCommitShas = new Set<string>();
+  private readonly pipelineUpdated = new Subject<void>();
+  readonly pipelineUpdated$ = this.pipelineUpdated.asObservable();
   private statusIdCounter = 0;
 
   constructor(
@@ -184,6 +193,8 @@ export class GitlabPipelineService implements OnModuleInit {
       });
     }
 
+    this.pipelineUpdated.next();
+
     return true;
   }
 
@@ -219,15 +230,17 @@ export class GitlabPipelineService implements OnModuleInit {
     }
   }
 
-  async isScheduledPipelineRunning(): Promise<boolean> {
+  async isScheduledPipelineRunning(repoName?: string): Promise<boolean> {
     try {
-      const running: PipelineSchema[] = await this.api.Pipelines.all(this.chaoticId, {
+      const projectId =
+        repoName === undefined ? this.chaoticId : await this.gitlabApiService.getRepoGitlabProjectId(repoName);
+      const running: PipelineSchema[] = await this.api.Pipelines.all(projectId, {
         scope: 'running',
         perPage: 100,
       });
       const scheduled = running.filter((pipeline) => pipeline.source === SCHEDULE_PIPELINE_SOURCE);
       for (const pipeline of scheduled) {
-        const jobs = await this.api.Jobs.all(this.chaoticId, { pipelineId: pipeline.id });
+        const jobs = await this.api.Jobs.all(projectId, { pipelineId: pipeline.id });
         const activeJobs = jobs.filter((job) => !SETTLED_JOB_STATUSES.has(job.status));
         if (activeJobs.length > 0) {
           this.pino.debug(
@@ -382,31 +395,32 @@ export class GitlabPipelineService implements OnModuleInit {
     }
   }
 
-  async commitCiConfig(
-    repoName: string,
-    pkgbase: string,
-    configText: string,
-    commitMessage: string,
-    options: { action?: 'update' | 'create' } = {},
-  ): Promise<boolean> {
-    const action = options.action ?? 'update';
+  async commitCiConfigs(repoName: string, changes: CiConfigChange[], commitMessage: string): Promise<boolean> {
+    const pkgbases = changes.map((change) => change.pkgbase);
     const repo = await this.repoRepository.findOne({ where: { name: repoName } });
     if (!repo?.gitlabProjectId || !this.api) {
-      this.pino.warn({ pkgbase, repoName }, 'Cannot commit .CI/config: repo or GitLab client unavailable');
+      this.pino.warn({ pkgbases, repoName }, 'Cannot commit .CI/config: repo or GitLab client unavailable');
       return false;
     }
 
     try {
-      const commit = await this.api.Commits.create(repo.gitlabProjectId, repo.gitRef || 'main', commitMessage, [
-        { action, filePath: `${pkgbase}/.CI/config`, content: configText },
-      ]);
+      const commit = await this.api.Commits.create(
+        repo.gitlabProjectId,
+        repo.gitRef || 'main',
+        commitMessage,
+        changes.map(({ action, pkgbase, configText }) => ({
+          action,
+          filePath: `${pkgbase}/.CI/config`,
+          content: configText,
+        })),
+      );
       if (commit.id) {
         this.registerCommitSha(commit.id);
       }
 
       return true;
     } catch (err) {
-      this.pino.warn({ err, pkgbase, repoName }, 'Committing .CI/config failed');
+      this.pino.warn({ err, pkgbases, repoName }, 'Committing .CI/config failed');
       return false;
     }
   }

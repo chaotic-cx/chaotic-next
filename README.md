@@ -177,4 +177,4 @@ We follow the [Contributor Covenant](CODE_OF_CONDUCT.md). Before submitting a PR
 - `pnpm lint` and `pnpm test` must pass
 - New migrations must be registered in `data.source.ts`
 - Commit messages should follow [Conventional Commits](https://www.conventionalcommits.org)
-  (the repo ships a commitizen + commitlint pre-commit hook)
+  (the repo ships a convco + commitlint pre-commit hook)
