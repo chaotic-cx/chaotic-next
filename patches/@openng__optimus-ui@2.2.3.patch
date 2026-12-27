@@ -1,5 +1,5 @@
 diff --git a/fesm2022/openng-optimus-ui-autofocus.mjs b/fesm2022/openng-optimus-ui-autofocus.mjs
-index e6004ad..6fe94a2 100644
+index edb3377..06ce514 100644
 --- a/fesm2022/openng-optimus-ui-autofocus.mjs
 +++ b/fesm2022/openng-optimus-ui-autofocus.mjs
 @@ -20,7 +20,8 @@ class AutoFocus extends BaseComponent {
@@ -13,10 +13,10 @@ index e6004ad..6fe94a2 100644
          }
          else {
 diff --git a/fesm2022/openng-optimus-ui-basecomponent.mjs b/fesm2022/openng-optimus-ui-basecomponent.mjs
-index 7746fed..dcfc718 100644
+index f303bc7..93c0bf2 100644
 --- a/fesm2022/openng-optimus-ui-basecomponent.mjs
 +++ b/fesm2022/openng-optimus-ui-basecomponent.mjs
-@@ -289,8 +289,11 @@ class BaseComponent {
+@@ -326,8 +326,11 @@ class BaseComponent {
      _loadThemeStyles() {
          if (this.$unstyled() || this.config?.theme() === 'none')
              return;
@@ -29,7 +29,7 @@ index 7746fed..dcfc718 100644
              const { primitive, semantic, global, style } = this.$style?.getCommonTheme?.() || {};
              this.baseStyle.load(primitive?.css, { name: 'primitive-variables', ...this.$styleOptions });
              this.baseStyle.load(semantic?.css, { name: 'semantic-variables', ...this.$styleOptions });
-@@ -299,14 +302,14 @@ class BaseComponent {
+@@ -336,14 +339,14 @@ class BaseComponent {
              Theme.setLoadedStyleName('common');
          }
          // component
@@ -47,7 +47,7 @@ index 7746fed..dcfc718 100644
              this.baseStyle.load(layerOrder, { name: 'layer-order', first: true, ...this.$styleOptions });
              Theme.setLoadedStyleName('layer-order');
 diff --git a/fesm2022/openng-optimus-ui-config.mjs b/fesm2022/openng-optimus-ui-config.mjs
-index b2ad775..7abcf2e 100644
+index ea5fdaf..101a03f 100644
 --- a/fesm2022/openng-optimus-ui-config.mjs
 +++ b/fesm2022/openng-optimus-ui-config.mjs
 @@ -2,7 +2,7 @@ import * as i0 from '@angular/core';
@@ -57,7 +57,7 @@ index b2ad775..7abcf2e 100644
 -import { DOCUMENT } from '@angular/common';
 +import { DOCUMENT, isPlatformServer } from '@angular/common';
  import { ThemeService, Theme } from '@openng/optimus-ui-styled';
- import { BaseStyle } from '@openng/optimus-ui/base';
+ import { BaseStyle, Base } from '@openng/optimus-ui/base';
  
 @@ -15,6 +15,7 @@ class ThemeProvider {
      isThemeChanged = false;
@@ -67,7 +67,7 @@ index b2ad775..7abcf2e 100644
      constructor() {
          effect(() => {
              ThemeService.on('theme:change', (newTheme) => {
-@@ -48,8 +49,8 @@ class ThemeProvider {
+@@ -49,8 +50,8 @@ class ThemeProvider {
      loadCommonTheme() {
          if (this.theme() === 'none')
              return;
