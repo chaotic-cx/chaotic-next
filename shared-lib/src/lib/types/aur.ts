@@ -14,6 +14,7 @@ export const diffScanFindingSchema = z.object({
     .boolean()
     .optional()
     .describe('When true the finding is informational and does not count toward the malware score'),
+  llmDismissal: z.string().optional().describe('Reason why the LLM scan judged this rule finding a false positive'),
 });
 export type DiffScanFinding = z.infer<typeof diffScanFindingSchema>;
 

@@ -17,7 +17,14 @@ import { findTyposquatFinding } from './typosquat';
 export type MrAutoFlagLabel = 'suspicious' | 'malware';
 
 export interface DiffScanVerdict {
-  label: MrAutoFlagLabel;
+  /**
+   * The label to apply, or null when the LLM scan lowered `suspicious`.
+   */
+  label: MrAutoFlagLabel | null;
+  /**
+   * The label by score alone, when the LLM scan lowered it.
+   */
+  loweredFrom: MrAutoFlagLabel | null;
   score: number;
   findings: DiffScanFinding[];
 }
@@ -60,24 +67,24 @@ export class DiffScanService {
     }
 
     findings.push(...(await eolFindings(files)));
-    if (options.withLlm ?? true) {
-      findings.push(...(await this.llmFindings(diffs)));
-    }
+    const ranked = rankFindings(findings);
+    if (!(options.withLlm ?? true)) return ranked;
 
-    return rankFindings(findings);
+    return rankFindings(await this.llmReview(diffs, ranked));
   }
 
   autoFlagVerdict(findings: DiffScanFinding[] | undefined): DiffScanVerdict | null {
-    if (!findings || findings.length === 0) return null;
+    if (!findings) return null;
 
     const scorable = findings.filter((finding) => !finding.informational);
-    if (scorable.length === 0) return null;
+    const score = totalScore(scorable);
+    const scoreLabel = labelForScore(score);
+    if (!scoreLabel) return null;
 
-    const score = scorable.reduce((sum, finding) => sum + SEVERITY_WEIGHTS[finding.severity], 0);
-    if (score >= MALWARE_SCORE_THRESHOLD) return { label: 'malware', score, findings };
-    if (score >= SUSPICIOUS_SCORE_THRESHOLD) return { label: 'suspicious', score, findings };
+    const confirmedLabel = labelForScore(totalScore(scorable.filter((finding) => !finding.llmDismissal)));
+    if (confirmedLabel === scoreLabel) return { label: scoreLabel, loweredFrom: null, score, findings };
 
-    return null;
+    return { label: scoreLabel === 'malware' ? 'suspicious' : null, loweredFrom: scoreLabel, score, findings };
   }
 
   private async missingDependencies(file: ScannedFile, options: ScanOptions): Promise<DiffScanFinding[]> {
@@ -102,14 +109,28 @@ export class DiffScanService {
     }
   }
 
-  private async llmFindings(diffs: MergeRequestDiffSchema[]): Promise<DiffScanFinding[]> {
+  private async llmReview(
+    diffs: MergeRequestDiffSchema[],
+    ruleFindings: DiffScanFinding[],
+  ): Promise<DiffScanFinding[]> {
     try {
-      return (await this.llmScan?.scan(diffs)) ?? [];
+      return (await this.llmScan?.review(diffs, ruleFindings)) ?? ruleFindings;
     } catch (err) {
       this.pino.warn({ err }, 'LLM scan failed');
-      return [];
+      return ruleFindings;
     }
   }
+}
+
+function totalScore(findings: DiffScanFinding[]): number {
+  return findings.reduce((sum, finding) => sum + SEVERITY_WEIGHTS[finding.severity], 0);
+}
+
+function labelForScore(score: number): MrAutoFlagLabel | null {
+  if (score >= MALWARE_SCORE_THRESHOLD) return 'malware';
+  if (score >= SUSPICIOUS_SCORE_THRESHOLD) return 'suspicious';
+
+  return null;
 }
 
 async function eolFindings(files: ScannedFile[]): Promise<DiffScanFinding[]> {

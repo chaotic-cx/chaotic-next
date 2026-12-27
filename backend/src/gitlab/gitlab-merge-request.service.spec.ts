@@ -194,6 +194,62 @@ describe('GitlabMergeRequestService.autoFlagMergeRequests', () => {
     expect(mrEdit).not.toHaveBeenCalled();
   });
 
+  describe('when Claude dismissed the rule findings', () => {
+    const dismissed = { ...criticalFinding, llmDismissal: 'Only prints a hint.' };
+    const dismissedWarning = { ...dismissed, severity: 'warning' } as const;
+    const diffRefs = { base_sha: 'base', head_sha: 'head', start_sha: 'start' };
+
+    it('lowers malware to suspicious and says so in the label, the line comment and the note', async () => {
+      const { service, mrEdit, noteCreate, discussionsCreate } = createService();
+      const lowered = mr({ diff_refs: diffRefs, scanFindings: [dismissed] });
+
+      await service.autoFlagMergeRequests([lowered]);
+
+      expect(mrEdit).toHaveBeenCalledWith('test-project-id', 1, { addLabels: 'suspicious,llm-lowered' });
+      expect(lowered.labels).toEqual(['human-review', 'suspicious', 'llm-lowered']);
+      expect(discussionsCreate.mock.calls[0]?.[2]).toContain('Claude: false positive.** Only prints a hint.');
+      expect(noteCreate.mock.calls[0]?.[2]).toContain('Lowered by Claude** from `malware` to `suspicious`');
+    });
+
+    it('posts one note without threads when no label is left', async () => {
+      const { service, mrEdit, noteCreate, discussionsCreate } = createService();
+      const lowered = mr({ diff_refs: diffRefs, scanFindings: [dismissedWarning, dismissedWarning] });
+
+      await service.autoFlagMergeRequests([lowered]);
+      await service.autoFlagMergeRequests([lowered]);
+
+      expect(mrEdit).toHaveBeenCalledExactlyOnceWith('test-project-id', 1, { addLabels: 'llm-lowered' });
+      expect(discussionsCreate).not.toHaveBeenCalled();
+      expect(noteCreate).toHaveBeenCalledTimes(1);
+      expect(noteCreate.mock.calls[0]?.[2]).toContain('from `suspicious` to no label');
+      expect(noteCreate.mock.calls[0]?.[2]).toContain('Only prints a hint.');
+    });
+
+    it('does not mark an MR that keeps its malware label', async () => {
+      const { service, mrEdit } = createService();
+
+      await service.autoFlagMergeRequests([mr({ labels: ['malware'], scanFindings: [dismissed] })]);
+
+      expect(mrEdit).not.toHaveBeenCalled();
+    });
+
+    it('removes the marker when a later scan confirms the findings or finds nothing', async () => {
+      const { service, mrEdit, noteCreate } = createService();
+
+      await service.autoFlagMergeRequests([
+        mr({ labels: ['suspicious', 'llm-lowered'], scanFindings: [criticalFinding] }),
+        mr({ iid: 2, labels: ['llm-lowered'], scanFindings: [] }),
+      ]);
+
+      expect(mrEdit).toHaveBeenCalledWith('test-project-id', 1, {
+        addLabels: 'malware',
+        removeLabels: 'llm-lowered',
+      });
+      expect(mrEdit).toHaveBeenCalledWith('test-project-id', 2, { removeLabels: 'llm-lowered' });
+      expect(noteCreate).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('leaves MRs without notable findings alone', async () => {
     const { service, mrEdit, cacheSet } = createService();
     const info = {

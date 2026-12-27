@@ -64,6 +64,9 @@
       "clean": "sauber",
       "unknown": "unbekannt"
     },
+    "llm": {
+      "falsePositive": "Claude: Fehlalarm."
+    },
     "vt": {
       "indicators": "VirusTotal-Indikatoren",
       "pending": "Die Ergebnisse erscheinen, sobald alle Indikatoren geprüft sind.",
@@ -731,6 +734,10 @@
       "autoUpdatedTooltip": "Versionen werden automatisch per nvchecker geprüft.",
       "rebuildsOn": "Rebuild bei: {{triggers}}",
       "rebuildsOnTooltip": "Dieses Paket wird neu gebaut, wenn sich diese Libraries ändern."
+    },
+    "llmLowered": {
+      "label": "Von Claude herabgestuft",
+      "tooltip": "Die Scan-Regeln ergaben ein höheres Label. Claude hat Regelbefunde als Fehlalarm bewertet und es um eine Stufe herabgestuft."
     },
     "securityScan": "Security-Scan",
     "noFileChanges": "Dieser Merge Request enthält keine Dateiänderungen.",

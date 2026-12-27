@@ -2,6 +2,7 @@ import {
   type DiffScanFinding,
   type FlagReason,
   type MergeRequestWithDiffs,
+  MR_LABEL_LLM_LOWERED,
   NotificationPayload,
   totalEngines,
   type VtIndicatorReport,
@@ -52,6 +53,18 @@ const MERGE_STATUS_SETTLE_POLL_MS = 3_000;
 const MAX_MERGEABILITY_RECHECKS = 3;
 const BLOCKING_MERGE_LABELS = ['hold'] as const;
 const MISSING_DIFFS_RETRY_DELAYS_MS = [30_000, 60_000, 120_000, 240_000] as const;
+
+function verdictHeadline({ label, loweredFrom, score }: DiffScanVerdict): string {
+  const scan = `🤖 **Automated security scan**: score ${score}`;
+  if (!loweredFrom) return `${scan}, added label \`${label}\`.`;
+
+  const result = label ? `to \`${label}\`` : 'to no label';
+  return `${scan}. ⬇️ **Lowered by Claude** from \`${loweredFrom}\` ${result}, because it judged rule findings as false positives.`;
+}
+
+function dismissalNote(finding: DiffScanFinding): string | null {
+  return finding.llmDismissal ? `✅ **Claude: false positive.** ${finding.llmDismissal}` : null;
+}
 
 function isRecheckingMergeability(mr: Pick<MergeRequestSchema, 'detailed_merge_status'>): boolean {
   return mr.detailed_merge_status === 'checking' || mr.detailed_merge_status === 'unchecked';
@@ -551,22 +564,15 @@ export class GitlabMergeRequestService implements OnModuleInit, OnApplicationShu
     const flaggedMrs: MergeRequestWithDiffs[] = [];
     for (const mr of mrs) {
       const verdict = this.diffScanService.autoFlagVerdict(mr.scanFindings);
-      if (!verdict) {
-        if (mr.scanFindings && mr.scanFindings.length > 0) {
-          this.pino.debug({ mrIid: mr.iid }, 'Scan score below label thresholds, leaving MR unlabelled');
-        }
-
-        continue;
-      }
-      if (this.hasAutoFlagLabel(mr.labels, verdict.label)) {
-        this.pino.debug(
-          { mrIid: mr.iid, label: verdict.label, score: verdict.score },
-          'Verdict label already present, skipping',
-        );
-        continue;
+      if (!verdict && mr.scanFindings?.length) {
+        this.pino.debug({ mrIid: mr.iid }, 'Scan score below label thresholds');
       }
 
-      this.pino.debug({ mrIid: mr.iid, label: verdict.label, score: verdict.score }, 'Applying auto-flag verdict');
+      const { added, removed } = this.autoFlagLabelChange(mr.labels, verdict);
+      if (added.length === 0 && removed.length === 0) continue;
+
+      const logContext = { mrIid: mr.iid, added, removed, score: verdict?.score, loweredFrom: verdict?.loweredFrom };
+      this.pino.debug(logContext, 'Applying auto-flag verdict');
 
       try {
         /**
@@ -574,13 +580,16 @@ export class GitlabMergeRequestService implements OnModuleInit, OnApplicationShu
          * changes since our snapshot was taken and could wipe e.g. human-review.
          */
         await this.api.MergeRequests.edit(this.chaoticId, mr.iid, {
-          addLabels: verdict.label,
+          addLabels: added.join(',') || undefined,
+          removeLabels: removed.join(',') || undefined,
         });
-        mr.labels.push(verdict.label);
+        mr.labels = [...mr.labels.filter((label) => !removed.includes(label)), ...added];
         flaggedMrs.push(mr);
         changed = true;
-        this.pino.warn({ mrIid: mr.iid, label: verdict.label, score: verdict.score }, 'Auto-flagged MR');
-        await this.postScanVerdictComments(mr, verdict);
+        this.pino.warn(logContext, 'Auto-flagged MR');
+        if (verdict && added.length > 0) {
+          await this.postScanVerdictComments(mr, verdict);
+        }
       } catch (err) {
         this.pino.warn({ err, mrIid: mr.iid }, 'Could not auto-flag MR');
       }
@@ -592,6 +601,27 @@ export class GitlabMergeRequestService implements OnModuleInit, OnApplicationShu
     }
   }
 
+  /**
+   * An MR that already carries the unlowered label keeps it, so it does not get the lowered marker.
+   */
+  private autoFlagLabelChange(
+    labels: string[],
+    verdict: DiffScanVerdict | null,
+  ): { added: string[]; removed: string[] } {
+    const added: string[] = [];
+    if (verdict?.label && !this.hasAutoFlagLabel(labels, verdict.label)) {
+      added.push(verdict.label);
+    }
+
+    const isLowered = verdict?.loweredFrom ? !this.hasAutoFlagLabel(labels, verdict.loweredFrom) : false;
+    const isMarked = labels.includes(MR_LABEL_LLM_LOWERED);
+    if (isLowered && !isMarked) {
+      added.push(MR_LABEL_LLM_LOWERED);
+    }
+
+    return { added, removed: isMarked && !isLowered ? [MR_LABEL_LLM_LOWERED] : [] };
+  }
+
   private hasAutoFlagLabel(labels: string[], label: MrAutoFlagLabel): boolean {
     if (labels.includes(label)) return true;
 
@@ -600,7 +630,7 @@ export class GitlabMergeRequestService implements OnModuleInit, OnApplicationShu
 
   private async postScanVerdictComments(mr: MergeRequestWithDiffs, verdict: DiffScanVerdict): Promise<void> {
     const refs = mr.diff_refs ?? null;
-    if (!refs) {
+    if (!refs || !verdict.label) {
       await this.postScanVerdictNote(mr.iid, verdict, verdict.findings);
       return;
     }
@@ -611,10 +641,12 @@ export class GitlabMergeRequestService implements OnModuleInit, OnApplicationShu
     const attempted = new Set<DiffScanFinding>(anchorCandidates);
     const summary = verdict.findings.filter((finding) => !attempted.has(finding));
     for (const finding of anchorCandidates) {
+      const dismissal = dismissalNote(finding);
       const body = [
         `🤖 **${finding.ruleId} — ${finding.ruleName}** (${finding.severity})`,
         '',
         finding.description,
+        ...(dismissal ? ['', dismissal] : []),
       ].join('\n');
       try {
         await this.api.MergeRequestDiscussions.create(this.chaoticId, mr.iid, body, {
@@ -639,19 +671,12 @@ export class GitlabMergeRequestService implements OnModuleInit, OnApplicationShu
   }
 
   private async postScanVerdictNote(iid: number, verdict: DiffScanVerdict, findings: DiffScanFinding[]): Promise<void> {
-    const bullets = findings.map(
-      (finding) =>
-        `- **${finding.severity}** ${finding.ruleId} ${finding.ruleName} — \`${finding.file}${finding.line !== undefined ? `:${finding.line}` : ''}\``,
-    );
-    await this.api.MergeRequestNotes.create(
-      this.chaoticId,
-      iid,
-      [
-        `🤖 **Automated security scan**: score ${verdict.score}, added label \`${verdict.label}\`.`,
-        '',
-        ...bullets,
-      ].join('\n'),
-    );
+    const bullets = findings.map((finding) => {
+      const location = finding.line === undefined ? finding.file : `${finding.file}:${finding.line}`;
+      const hit = `- **${finding.severity}** ${finding.ruleId} ${finding.ruleName} — \`${location}\``;
+      return [hit, dismissalNote(finding)].filter(Boolean).join(' — ');
+    });
+    await this.api.MergeRequestNotes.create(this.chaoticId, iid, [verdictHeadline(verdict), '', ...bullets].join('\n'));
   }
 
   /**

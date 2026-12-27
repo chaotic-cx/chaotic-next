@@ -20,6 +20,7 @@ import {
   type DiffScanSeverity,
   FLAG_REASON_MAX_LENGTH,
   MergeRequestWithDiffs,
+  MR_LABEL_LLM_LOWERED,
   type MrPackageInfo,
   PKGBUILD_SOURCE_AUR,
   type VtIndicatorReport,
@@ -77,6 +78,7 @@ interface PackageLink {
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
+
   return target.isContentEditable || target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
 }
 
@@ -85,6 +87,7 @@ const FLASH_CLASS = 'new-mr-flash';
 
 function parseNewMrIids(raw: string | null): number[] {
   if (!raw) return [];
+
   return raw
     .split(',')
     .map(Number)
@@ -103,6 +106,7 @@ export function newMrChipDecision(
   renderedIids: ReadonlySet<number>,
 ): { dot: boolean | null; highlightIid: number | null } {
   if (!loadSucceeded || batchIids.length === 0) return { dot: null, highlightIid: null };
+
   const present = batchIids.filter((iid) => renderedIids.has(iid));
   return { dot: present.length > 0, highlightIid: present[0] ?? null };
 }
@@ -232,11 +236,13 @@ export class MrOverviewComponent implements OnInit {
         if (event.hasNewMr) {
           this.hasNewMr.set(true);
         }
+
         const currentMrs = untracked(this.mrOverviewService.mergeRequests);
         const updatedById = new Map(event.mr.map((mr) => [mr.id, mr]));
         const updatedMrs = currentMrs.map((currentMr) => {
           const updatedMr = updatedById.get(currentMr.id);
           if (updatedMr === undefined) return currentMr;
+
           return {
             ...currentMr,
             ...updatedMr,
@@ -244,13 +250,13 @@ export class MrOverviewComponent implements OnInit {
             diffs: updatedMr.diffs ? this.mrOverviewService.sortDiff(updatedMr.diffs) : currentMr.diffs,
           };
         });
-
         this.mrOverviewService.mergeRequests.set(updatedMrs);
       });
 
     this.route.queryParamMap.pipe(takeUntilDestroyed()).subscribe((params) => {
       const iids = parseNewMrIids(params.get('newMr'));
       if (iids.length === 0) return;
+
       this.pendingNewMrIids.update((pending) => [...new Set([...pending, ...iids])]);
       void this.router
         .navigate([], {
@@ -270,6 +276,7 @@ export class MrOverviewComponent implements OnInit {
    */
   private async evaluatePendingNewMrs(): Promise<void> {
     if (this.evaluatingNewMrs) return;
+
     this.evaluatingNewMrs = true;
     try {
       while (untracked(this.pendingNewMrIids).length > 0) {
@@ -284,6 +291,7 @@ export class MrOverviewComponent implements OnInit {
           this.highlightLinkedMr(decision.highlightIid);
         }
         if (!loaded) return;
+
         this.pendingNewMrIids.update((pending) => pending.filter((iid) => !iids.includes(iid)));
       }
     } finally {
@@ -304,6 +312,7 @@ export class MrOverviewComponent implements OnInit {
   private flashMrRow(iid: number): void {
     const row = this.listRow(iid);
     if (!row) return;
+
     row.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'nearest' });
     // Reduced motion runs no animation, so no animationend event would remove the class.
     if (prefersReducedMotion()) return;
@@ -375,6 +384,7 @@ export class MrOverviewComponent implements OnInit {
     if (this.detailPushedToHistory) {
       this.detailPushedToHistory = false;
       this.location.back();
+
       return;
     }
 
@@ -389,6 +399,7 @@ export class MrOverviewComponent implements OnInit {
   private revealDetail(): void {
     const detail = this.hostElement.querySelector<HTMLElement>('.mr-detail');
     if (!detail || detail.getBoundingClientRect().top >= 0) return;
+
     detail.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'start' });
   }
 
@@ -404,6 +415,7 @@ export class MrOverviewComponent implements OnInit {
   private moveSelection(delta: number): void {
     const next = this.stepMr(delta);
     if (!next) return;
+
     afterNextRender(() => this.listRow(next.iid)?.focus(), { injector: this.injector });
   }
 
@@ -418,6 +430,7 @@ export class MrOverviewComponent implements OnInit {
     if (!next) return null;
 
     this.selectMr(next, true);
+
     return next;
   }
 
@@ -431,6 +444,7 @@ export class MrOverviewComponent implements OnInit {
     const items: MenuItem[] = [];
     for (const action of target.actions) {
       if (action === 'approve') continue;
+
       const button = this.actionButton(target.mr, action);
       items.push({
         label: this.transloco.translate(button.labelKey),
@@ -454,7 +468,12 @@ export class MrOverviewComponent implements OnInit {
 
   protected rowTone(mr: MergeRequestWithDiffs): RowTone {
     if (mr.labels.includes('hold')) return 'hold';
+
     return this.scanSummary(mr)?.tagSeverity ?? 'success';
+  }
+
+  protected isLlmLowered(mr: MergeRequestWithDiffs): boolean {
+    return mr.labels.includes(MR_LABEL_LLM_LOWERED);
   }
 
   protected scanNeedsReview(mr: MergeRequestWithDiffs): boolean {
@@ -479,6 +498,7 @@ export class MrOverviewComponent implements OnInit {
   protected openFlagDialog(mr: MergeRequestWithDiffs, label: 'dangerous' | 'hold'): void {
     if (this.actionsDisabled(mr)) return;
     if (mr.labels.includes(label)) return;
+
     this.flagReason.set(mr.flagReason?.action === label ? mr.flagReason.text : '');
     this.flagDialog.set({ mr, label });
   }
@@ -491,6 +511,7 @@ export class MrOverviewComponent implements OnInit {
   protected editFlagReason(mr: MergeRequestWithDiffs): void {
     const reason = mr.flagReason;
     if (!reason || this.isLoading(mr, 'any')) return;
+
     this.flagReason.set(reason.text);
     this.flagDialog.set({ mr, label: reason.action });
   }
@@ -514,6 +535,7 @@ export class MrOverviewComponent implements OnInit {
   protected async confirmFlag(): Promise<void> {
     const pending = this.flagDialog();
     if (!pending || !this.flagReasonValid()) return;
+
     const ok = await this.mrOverviewService.flag(pending.mr, pending.label, this.flagReason().trim());
     if (ok) {
       this.closeFlagDialog();
@@ -543,6 +565,7 @@ export class MrOverviewComponent implements OnInit {
         loadingMap.get(`${mr.iid}:flag:hold`) === true
       );
     }
+
     const key = `${mr.iid}:${action}`;
     return loadingMap.get(key) === true;
   }
@@ -560,7 +583,6 @@ export class MrOverviewComponent implements OnInit {
   protected actionsFor(mr: MergeRequestWithDiffs): MrAction[] {
     const onHold = mr.labels.includes('hold');
     const autoUpdate = mr.labels.includes('nvchecker') && !onHold;
-
     return MR_ACTIONS.filter((action) => !(action === 'hold' && onHold) && !(action === 'dangerous' && autoUpdate));
   }
 
@@ -569,6 +591,7 @@ export class MrOverviewComponent implements OnInit {
       void this.mrOverviewService.approve(mr);
       return;
     }
+
     this.openFlagDialog(mr, action);
   }
 
@@ -628,8 +651,8 @@ export class MrOverviewComponent implements OnInit {
   protected scanSummary(mr: MergeRequestWithDiffs): ScanSummary | null {
     const findings = mr.scanFindings ?? [];
     if (findings.length === 0) return null;
-    const worst = findings.reduce((a, b) => (this.severityOrder[a.severity] <= this.severityOrder[b.severity] ? a : b));
 
+    const worst = findings.reduce((a, b) => (this.severityOrder[a.severity] <= this.severityOrder[b.severity] ? a : b));
     return {
       tagSeverity: this.presenter.findingSeverity[worst.severity],
       label: this.presenter.findingCount(findings.length),
@@ -675,10 +698,12 @@ export class MrOverviewComponent implements OnInit {
     const byLine = new Map<number, DiffScanFinding[]>();
     for (const finding of mr.scanFindings ?? []) {
       if (finding.file !== path || finding.line === undefined) continue;
+
       const findings = byLine.get(finding.line) ?? [];
       findings.push(finding);
       byLine.set(finding.line, findings);
     }
+
     return byLine;
   }
 

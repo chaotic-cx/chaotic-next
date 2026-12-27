@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 export const envValidationSchema = z.looseObject({
+  ANTHROPIC_API_KEY: z.string().min(1).optional(),
   AUR_MIRROR_PATH: z.string().min(1).optional(),
   AUR_MIRROR_URL: z.url().optional(),
   AUTH_COOKIE_DOMAIN: z.string().min(1).optional(),
@@ -21,10 +22,6 @@ export const envValidationSchema = z.looseObject({
   CAUR_BUILDER_WORKDIR: z.string().min(1).optional(),
   CAUR_PORT: z.string().regex(/^\d+$/).optional(),
   CAUR_TRUST_PROXY: z.string().min(1).optional(),
-  OPENROUTER_API_KEY: z.string().min(1).optional(),
-  LLM_API_KEY: z.string().min(1).optional(),
-  LLM_API_URL: z.string().min(1).optional(),
-  LLM_MODELS: z.string().min(1).optional(),
   GITLAB_REDIRECT_URI: z.url().optional(),
   HTTP_LOGGING: z.enum(['true', 'false']).optional(),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).optional(),

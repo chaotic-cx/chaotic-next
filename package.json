@@ -46,6 +46,7 @@
     "@angular/router": "22.2.3",
     "@angular/service-worker": "22.2.3",
     "@angular/ssr": "22.2.4",
+    "@anthropic-ai/sdk": "^1.25.0",
     "@fastify/helmet": "^13.2.0",
     "@fontsource-variable/inter": "^5.3.0",
     "@fontsource-variable/jetbrains-mono": "^5.3.0",

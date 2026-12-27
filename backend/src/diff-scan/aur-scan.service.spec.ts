@@ -208,6 +208,23 @@ describe('AurScanService', () => {
     expect(scan.skippedBinaryFiles).toEqual(['blob.tar.xz']);
   });
 
+  it('keeps several findings of one rule in the same file', async () => {
+    vi.stubGlobal('fetch', aurFetchMock());
+    const llmFinding = { ruleId: 'LLM-001', ruleName: 'LLM scan', severity: 'warning', file: 'PKGBUILD' } as const;
+    const llmFindings = [
+      { ...llmFinding, description: 'First.', line: 1, match: 'a' },
+      { ...llmFinding, description: 'Second.', line: 2, match: 'b' },
+    ];
+    const service = new AurScanService(
+      { scanDiffs: vi.fn(async () => llmFindings) } as never,
+      { enabled: false } as never,
+      { getMaintainerRegistrationDate: vi.fn(async () => null) } as never,
+      pinoStub,
+    );
+
+    expect((await service.startScan('evilpkg')).findings).toEqual(llmFindings);
+  });
+
   describe('with a local mirror', () => {
     function makeMirrorService() {
       const mirror = {

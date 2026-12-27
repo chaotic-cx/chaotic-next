@@ -30,6 +30,11 @@ const SEVERITY_LABELS: Record<DiffScanSeverity, string> = {
       }}</span>
       <code class="finding__location">{{ location() }}</code>
       <code class="finding__match">{{ finding().match }}</code>
+      @if (finding().llmDismissal; as reason) {
+        <span class="finding__dismissal">
+          <strong>{{ t('aurScan.llm.falsePositive') }}</strong> {{ reason }}
+        </span>
+      }
     </button>
   `,
   styles: `
@@ -42,7 +47,8 @@ const SEVERITY_LABELS: Record<DiffScanSeverity, string> = {
       grid-template-columns: 5.5rem minmax(0, 1fr) auto;
       grid-template-areas:
         'severity rule location'
-        '. match match';
+        '. match match'
+        '. dismissal dismissal';
       align-items: baseline;
       gap: 0.25rem 0.75rem;
       width: 100%;
@@ -97,6 +103,13 @@ const SEVERITY_LABELS: Record<DiffScanSeverity, string> = {
       color: var(--chaotic-fg-muted);
     }
 
+    .finding__dismissal {
+      grid-area: dismissal;
+      overflow-wrap: anywhere;
+      font-size: 0.75rem;
+      color: var(--catppuccin-color-green);
+    }
+
     .finding--critical {
       --finding-tone: var(--catppuccin-color-red);
     }
@@ -115,7 +128,8 @@ const SEVERITY_LABELS: Record<DiffScanSeverity, string> = {
         grid-template-areas:
           'severity location'
           'rule rule'
-          'match match';
+          'match match'
+          'dismissal dismissal';
       }
     }
   `,

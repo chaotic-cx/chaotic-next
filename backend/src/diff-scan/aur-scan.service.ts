@@ -7,7 +7,6 @@ import {
   type AurRpcPackage,
   type AurRpcSearchResponse,
   type AurScanStreamChunk,
-  type DiffScanFinding,
 } from '@chaotic-next/shared-lib';
 import { type MergeRequestDiffSchema } from '@gitbeaker/core';
 import { Injectable, NotFoundException, Optional } from '@nestjs/common';
@@ -204,14 +203,12 @@ export class AurScanService {
       scan.scannedFiles = changes.map((change) => change.new_path);
 
       const withLlm = options?.withLlm ?? options?.withVirusTotal ?? true;
-      scan.findings = this.dedupeFindings(
-        await timed(phaseMs, 'rules', () =>
-          this.diffScanService.scanDiffs(changes, {
-            surface: 'full-file',
-            fetchAurDependencies: this.packageDependencies.bind(this),
-            withLlm,
-          }),
-        ),
+      scan.findings = await timed(phaseMs, 'rules', () =>
+        this.diffScanService.scanDiffs(changes, {
+          surface: 'full-file',
+          fetchAurDependencies: this.packageDependencies.bind(this),
+          withLlm,
+        }),
       );
 
       if (isBeforeCutoff(scan.packageMeta.firstSubmitted)) {
@@ -539,19 +536,6 @@ export class AurScanService {
       this.pino.warn({ err, query }, 'AUR search failed');
       return [];
     }
-  }
-
-  /** Keeps the first finding per rule and file, so repeated matches collapse to one. */
-  private dedupeFindings(findings: DiffScanFinding[]): DiffScanFinding[] {
-    const seen = new Set<string>();
-    return findings.filter((finding) => {
-      const key = `${finding.ruleId}:${finding.file}`;
-      if (seen.has(key)) return false;
-
-      seen.add(key);
-
-      return true;
-    });
   }
 
   private rememberScan(scan: AurPackageScan): void {

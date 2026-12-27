@@ -64,6 +64,9 @@
       "clean": "clean",
       "unknown": "unknown"
     },
+    "llm": {
+      "falsePositive": "Claude: false positive."
+    },
     "vt": {
       "indicators": "VirusTotal indicators",
       "pending": "Results appear once every indicator is checked.",
@@ -731,6 +734,10 @@
       "autoUpdatedTooltip": "Versions are auto-checked via nvchecker.",
       "rebuildsOn": "Rebuilds on: {{triggers}}",
       "rebuildsOnTooltip": "This package is rebuilt when these libraries change."
+    },
+    "llmLowered": {
+      "label": "Lowered by Claude",
+      "tooltip": "The scan rules gave a higher label. Claude judged rule findings as false positives and lowered it by one step."
     },
     "securityScan": "Security scan",
     "noFileChanges": "This merge request has no file changes.",

@@ -197,6 +197,7 @@ export const MR_LABEL_HUMAN_REVIEW = 'human-review';
 export const MR_LABEL_DANGEROUS = 'dangerous';
 export const MR_LABEL_HOLD = 'hold';
 export const MR_LABEL_APPROVED = 'approved';
+export const MR_LABEL_LLM_LOWERED = 'llm-lowered';
 
 /** Whether a merge request belongs in the review queue: it waits for a human and is not flagged dangerous. */
 export function isReviewQueueMergeRequest(mr: { labels: string[] }): boolean {

@@ -55,6 +55,15 @@
                   @if (mr.labels.includes('hold')) {
                     <p-tag class="ml-2 align-middle" [value]="t('reviewQueue.onHold')" severity="warn" />
                   }
+                  @if (isLlmLowered(mr)) {
+                    <p-tag
+                      class="ml-2 align-middle"
+                      [pTooltip]="t('reviewQueue.llmLowered.tooltip')"
+                      [value]="t('reviewQueue.llmLowered.label')"
+                      severity="info"
+                      tooltipPosition="bottom"
+                    />
+                  }
                 </h2>
                 @if (detailOpen()) {
                   <span class="mr-head__steps">
@@ -183,6 +192,9 @@
                         }
                         @if (scanSummary(mr); as summary) {
                           <span>{{ t(summary.label.key, summary.label.params) }}</span>
+                        }
+                        @if (isLlmLowered(mr)) {
+                          <span>{{ t('reviewQueue.llmLowered.label') }}</span>
                         }
                       }
                     </span>

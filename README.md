@@ -83,6 +83,7 @@ See `backend/src/config/` for the full list. The most important ones:
 | `NODE_ENV`                                | `development`                      | `production` disables TypeORM schema sync                                 |
 | `CAUR_PORT`                               | `3000`                             | Backend listen port                                                       |
 | `CAUR_DB_KEY`                             | —                                  | AES key used to encrypt repo API tokens at rest                           |
+| `ANTHROPIC_API_KEY`                       | —                                  | Enables the Claude review of MR diffs and AUR packages                    |
 | `REDIS_PASSWORD` / `REDIS_SSH_*`          | —                                  | Redis + SSH tunnel for Moleculer events                                   |
 | `REPOMANAGER_SCHEDULE`                    | `0 * * * *`                        | Cron schedule for the repo-manager run                                    |
 | `REPOMANAGER_MIRROR_URL`                  | `https://arch.mirror.constant.com` | Arch mirror used for the `.files` DBs and package archives                |

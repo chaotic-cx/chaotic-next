@@ -17,7 +17,7 @@
           </button>
           @if (expandedLine() === line.lineNumber) {
             <div class="diff-findings">
-              @for (finding of findings; track finding.ruleId) {
+              @for (finding of findings; track $index) {
                 <div class="diff-finding">
                   <span class="diff-finding__rule">{{ finding.ruleName }}</span>
                   <span class="diff-finding__description">{{ finding.description }}</span>

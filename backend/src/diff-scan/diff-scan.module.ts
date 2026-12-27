@@ -9,6 +9,7 @@ import { AurMirrorService } from './aur-mirror.service';
 import { AurScanMetric } from './aur-scan-metric.entity';
 import { AurScanService } from './aur-scan.service';
 import { DiffScanService } from './diff-scan.service';
+import { LlmScanResult } from './llm-scan-result.entity';
 import { LlmScanService } from './llm-scan.service';
 import { DiffScanRuleData } from './rule-data.entity';
 import { RuleDataService } from './rule-data.service';
@@ -28,6 +29,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
       AurMaintainerInfoEntity,
       AurScanMetric,
       DiffScanRuleData,
+      LlmScanResult,
       ArchlinuxPackage,
       Package,
     ]),

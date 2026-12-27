@@ -1,6 +1,7 @@
 import { Build, Builder, Repo, SilencedBuildFailure, UpdateLastBuilderActive } from '../builder/builder.entity';
 import { AurMaintainerInfoEntity } from '../diff-scan/aur-maintainer-info.entity';
 import { AurMaintainerSnapshot } from '../diff-scan/aur-maintainer-snapshot.entity';
+import { LlmScanResult } from '../diff-scan/llm-scan-result.entity';
 import { DiffScanRuleData } from '../diff-scan/rule-data.entity';
 import { VirusTotalVerdict } from '../diff-scan/virus-total-verdict.entity';
 import { MrAction } from '../gitlab/mr-action.entity';
@@ -42,6 +43,7 @@ import { MrActionReason1789137958000 } from '../migrations/1789137958000-MrActio
 import { AddArchPackageTriggersPending1790881960429 } from '../migrations/1790881960429-AddArchPackageTriggersPending';
 import { AddAnalysisBrokenSince1790959740748 } from '../migrations/1790959740748-AddAnalysisBrokenSince';
 import { AddBuildPkgbaseStatusIndex1791017025764 } from '../migrations/1791017025764-AddBuildPkgbaseStatusIndex';
+import { LlmScanResult1798363000000 } from '../migrations/1798363000000-LlmScanResult';
 import { AurScanMetric } from '../diff-scan/aur-scan-metric.entity';
 import { NotificationPreference } from '../notifications/notification-preference.entity';
 import { NotificationSubscription } from '../notifications/notification-subscription.entity';
@@ -80,6 +82,7 @@ export const dataSourceOptions: DataSourceOptions = {
     AurMaintainerSnapshot,
     AurMaintainerInfoEntity,
     DiffScanRuleData,
+    LlmScanResult,
     PortableBuild,
     AurScanMetric,
   ],
@@ -126,6 +129,7 @@ export const dataSourceOptions: DataSourceOptions = {
     AddArchPackageBump1791900000000,
     AddBuildLogContent1792924678889,
     AddArchPendingChange1798056000000,
+    LlmScanResult1798363000000,
   ],
   migrationsRun: true,
   cache: true,

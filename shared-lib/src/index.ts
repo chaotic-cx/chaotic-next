@@ -97,6 +97,7 @@ export {
   MR_LABEL_HUMAN_REVIEW,
   MR_LABEL_DANGEROUS,
   MR_LABEL_HOLD,
+  MR_LABEL_LLM_LOWERED,
   MR_LABEL_APPROVED,
   isReviewQueueMergeRequest,
   countReviewQueue,
