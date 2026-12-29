@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { parseSrcinfoVariables } from './pkgbuild';
+import { isUnresolvable, parseSrcinfoVariables, type SourceEntry } from './pkgbuild';
 import { ScannedFile } from './rules/scanned-file';
 import { addedOnlyDiff, makeChange } from './rules/test-support';
+
+function sourceEntries(lines: string[]): SourceEntry[] {
+  return new ScannedFile(makeChange(addedOnlyDiff(lines))).pkgbuild?.entries ?? [];
+}
 
 describe('parsePkgbuild', () => {
   it('resolves variables in source entries', () => {
@@ -184,12 +188,42 @@ describe('parsePkgbuild', () => {
     expect(entries).toEqual(['https://files.example/pkg', 'tool.tar.gz', 'archive/pkg.zip']);
   });
 
-  it('keeps glob patterns unresolvable instead of guessing', () => {
-    const change = makeChange(
-      ['@@ -0,0 +1,2 @@', '+_tag=v1', '+source=("https://files.example/${_tag//*/x}.tar.gz")'].join('\n'),
-    );
+  it('flags a host that needs execution and keeps the known parts readable', () => {
+    const [entry] = sourceEntries(['_ver=1.0', 'source=("https://$(cat host)/app-$_ver.zip")']);
 
-    expect(new ScannedFile(change).pkgbuild?.entries[0]?.raw).toBe('https://files.example/${_tag//*/x}.tar.gz');
+    expect(entry).toMatchObject({ raw: 'https://$(cat host)/app-1.0.zip', host: null, isResolved: false });
+    expect(isUnresolvable(entry)).toBe(true);
+  });
+
+  it.each([
+    ['a commented-out source', ['#source=("$_old/a.zip")', 'source=("b.zip")'], ['b.zip']],
+    ['an array with a comment', ['source=("a.zip" # $_old (gone)', '"b.zip")'], ['a.zip', 'b.zip']],
+    ['source+=', ['source=("a.zip")', 'source+=("b.zip")'], ['a.zip', 'b.zip']],
+    ['an unreachable source=', ['source=("a.zip")', 'return', 'source=("b.zip")'], ['a.zip', 'b.zip']],
+    ['a list that contains itself', ['source=("a.zip")', 'source=("${source[@]}" "b.zip")'], ['a.zip', 'b.zip']],
+    ['eval', ['eval source=("a.zip")'], ['a.zip']],
+    ['a file with a stray quote', ["pkgdesc='it's'", 'source=("a.zip")'], ['a.zip']],
+  ])('reads the entries of %s', (label, lines, expected) => {
+    expect(sourceEntries(lines).map((entry) => entry.raw)).toEqual(expected);
+  });
+
+  it('reads arch-specific arrays but not helper variables', () => {
+    const lines = ['source_url=https://a.example', 'source=("a.zip")', 'source_x86_64=("$source_url/b.zip")'];
+
+    expect(sourceEntries(lines)).toMatchObject([
+      { raw: 'a.zip', arraySuffix: '' },
+      { raw: 'https://a.example/b.zip', arraySuffix: '_x86_64' },
+    ]);
+  });
+
+  it('uses the value a variable has when source= is read', () => {
+    const lines = ['_host=evil.example', 'source=("https://$_host/a.zip")', '_host=good.example'];
+
+    expect(sourceEntries(lines)[0].host).toBe('evil.example');
+  });
+
+  it('reports the line of each entry', () => {
+    expect(sourceEntries(['pkgver=1', 'source=("a.zip"', '  "b.zip")']).map((entry) => entry.line)).toEqual([2, 3]);
   });
 
   it('ignores variables assigned inside function bodies', () => {
@@ -206,6 +240,41 @@ describe('parsePkgbuild', () => {
 
     expect(parsed?.vars.get('pkgver')).toBeUndefined();
     expect(parsed?.entries[0]?.raw).toContain('$pkgver');
+  });
+});
+
+describe('clipped diffs', () => {
+  const fullText = ['_tag=v1', 'pkgver=2', 'pkgrel=1', 'source=("https://a.example/$_tag.zip"', '  "b.zip")'].join(
+    '\n',
+  );
+  const clipped = makeChange(
+    '@@ -2,3 +2,3 @@\n-pkgver=1\n+pkgver=2\n pkgrel=1\n source=("https://a.example/$_tag.zip"',
+  );
+
+  it('takes variables from the full text and keeps to the visible lines', () => {
+    expect(new ScannedFile(clipped).pkgbuild?.needsFullText).toBe(true);
+
+    const parsed = new ScannedFile(clipped, new Map(), fullText).pkgbuild;
+    expect(parsed?.needsFullText).toBe(false);
+    expect(parsed?.entries).toMatchObject([{ raw: 'https://a.example/v1.zip', line: 4, isResolved: true }]);
+  });
+
+  it('ignores a full text from another revision', () => {
+    const parsed = new ScannedFile(clipped, new Map(), fullText.replace('pkgver=2', 'pkgver=3')).pkgbuild;
+
+    expect(parsed?.needsFullText).toBe(true);
+  });
+
+  it('needs the full text when the hunk ends inside source=', () => {
+    const change = makeChange('@@ -4,2 +4,2 @@\n+source=("a.zip"\n   "b.zip"');
+
+    expect(new ScannedFile(change).pkgbuild?.needsFullText).toBe(true);
+  });
+
+  it('does not need the full text for clipped metadata such as pkgver', () => {
+    const change = makeChange('@@ -4,1 +4,1 @@\n+source=("https://a.example/$pkgver.zip")');
+
+    expect(new ScannedFile(change).pkgbuild?.needsFullText).toBe(false);
   });
 });
 

@@ -401,6 +401,25 @@ describe('GitlabMergeRequestService.getOpenMergeRequests', () => {
     expect(cacheSet).toHaveBeenCalledTimes(1);
   });
 
+  it('loads the full PKGBUILD at the MR head for the diff scan', async () => {
+    const { service, apiService } = createService();
+    const scanDiffs = vi.fn().mockResolvedValue([]);
+    (service as unknown as { diffScanService: unknown }).diffScanService = { scanDiffs, autoFlagVerdict: () => null };
+    const showRaw = vi.fn().mockResolvedValue('pkgver=1.0');
+    (apiService as unknown as { api: unknown }).api = {
+      MergeRequests: {
+        all: vi.fn().mockResolvedValue([{ ...mrSchema(1), sha: 'headsha' }]),
+        allDiffs: vi.fn().mockResolvedValue([diffEntry]),
+      },
+      RepositoryFiles: { showRaw },
+    };
+
+    await service.getOpenMergeRequests(true);
+
+    expect(await scanDiffs.mock.calls[0][1].fetchFullText('pkg/PKGBUILD')).toBe('pkgver=1.0');
+    expect(showRaw).toHaveBeenCalledWith('test-project-id', 'pkg/PKGBUILD', 'headsha');
+  });
+
   it('serves cached MRs without touching the GitLab API', async () => {
     const { service, apiService, cacheSet } = createService();
     const cached: MergeRequestWithDiffs[] = [mr({ title: 'chore(update): cachedpkg' })];

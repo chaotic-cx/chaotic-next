@@ -35,7 +35,7 @@ import { NotificationService } from '../notifications/notification.service';
 import { cachedResult } from '../utils/cache';
 import { CACHE_TTL_MS, MAX_DAYS_WINDOW } from '../utils/constants';
 import { clampInt, errorMessage, mapWithConcurrency, nDaysInPast, sleep } from '../utils/functions';
-import { GitlabApiService } from './gitlab-api.service';
+import { GitlabApiService, gitlabRawFileToString } from './gitlab-api.service';
 import { GitlabPipelineService } from './gitlab-pipeline.service';
 import { type MrActor } from './interfaces';
 import { MrAction, MrActionType } from './mr-action.entity';
@@ -450,6 +450,8 @@ export class GitlabMergeRequestService implements OnModuleInit, OnApplicationShu
         const diffs = diffsByIid.get(mr.iid) ?? [];
         const scanFindings = await this.diffScanService.scanDiffs(diffs, {
           fetchAurDependencies: this.aurScanService.packageDependencies.bind(this.aurScanService),
+          fetchFullText: async (path) =>
+            gitlabRawFileToString(await this.api.RepositoryFiles.showRaw(this.chaoticId, path, mr.sha)),
         });
         // GitLab computes diffs of fresh MRs asynchronously, and a failed fetch also yields none: retry on the next fetch.
         if (diffs.length > 0) {

@@ -132,11 +132,14 @@ describe('real-world AUR fixtures', () => {
       const parsed = new ScannedFile(changes[0] as MergeRequestDiffSchema).pkgbuild;
       const entries = parsed?.entries ?? [];
 
-      expect(entries.map((entry) => entry.raw)).toEqual([
+      expect(entries.slice(0, 3).map((entry) => entry.raw)).toEqual([
         'https://github.com/CachyOS/linux/releases/download/cachyos-7.2.0-1/cachyos-7.2.0-1.tar.gz',
         'https://github.com/CachyOS/linux/releases/download/cachyos-7.2.0-1/cachyos-7.2.0-1.tar.gz.asc',
         'config',
       ]);
+      expect(entries.map((entry) => entry.raw)).toContain(
+        'https://raw.githubusercontent.com/cachyos/kernel-patches/master/7.2/sched/0001-bore-cachy.patch',
+      );
       expect(entries[0]?.host).toBe('github.com');
     });
 

@@ -1,11 +1,4 @@
-import {
-  extractArray,
-  isReputable,
-  type ParsedPkgbuild,
-  type SourceEntry,
-  unquote,
-  VARIABLE_REFERENCE,
-} from '../pkgbuild';
+import { entriesByArray, isReputable, isUnresolvable, type ParsedPkgbuild, type SourceEntry } from '../pkgbuild';
 import { entryHit, entryHits, type Rule, type RuleHit } from './rule';
 
 const GENERIC_FILE_HOST_SUFFIXES = [
@@ -56,25 +49,6 @@ function registrableDomain(host: string): string {
   return labels.slice(-labelCount).join('.');
 }
 
-/**
- * Reserved top-level metadata that makepkg resolves from the package's own
- * declarations before expanding `source=`. When one stays unresolved after
- * scanning, the defining line merely fell outside the diff context window;
- * makepkg still resolves it, so the download location is not unknown. The
- * scanner normally folds in the sibling `.SRCINFO` scalars to resolve these;
- * the membership set is the fallback for when no `.SRCINFO` is in the diff.
- */
-const MAKEPKG_METADATA_VARS = new Set(['pkgname', 'pkgbase', 'pkgver', 'pkgrel', 'epoch', 'pkgdesc', 'arch', 'url']);
-
-/** True when every unresolved `$` in a source entry references a reserved metadata variable. */
-function onlyReservedMetadataRemain(raw: string): boolean {
-  return !raw
-    .replace(VARIABLE_REFERENCE, (whole, bracedName: string, unused, bareName: string) =>
-      MAKEPKG_METADATA_VARS.has(bracedName ?? bareName) ? '' : whole,
-    )
-    .includes('$');
-}
-
 /** Ordered strongest-first, so the first array present decides the verdict. */
 const STRONG_CHECKSUM_ARRAYS = ['b2sums', 'sha512sums', 'sha384sums', 'sha256sums', 'sha224sums'];
 const WEAK_CHECKSUM_ARRAYS = ['sha1sums', 'cksums', 'md5sums'];
@@ -96,8 +70,12 @@ const CHECKSUM_RULE: Rule = {
 
   runsOn: ['full-file'],
   check(file) {
-    const finding = file.pkgbuild && checksumFinding(file.pkgbuild);
-    return finding ? [finding] : [];
+    const { pkgbuild } = file;
+    if (!pkgbuild) return [];
+
+    return [...entriesByArray(pkgbuild.entries)]
+      .map(([suffix, entries]) => checksumFinding(entries, suffix, pkgbuild.arrays))
+      .filter((hit) => hit !== null);
   },
 };
 
@@ -105,26 +83,26 @@ function isVerifiable(entry: SourceEntry): boolean {
   return !entry.isVcs && !COMMIT_SHA_IN_URL.test(entry.url) && !SIGNATURE_FILE.test(entry.url);
 }
 
-function checksumFinding(parsed: ParsedPkgbuild): RuleHit | null {
-  const firstVerifiable = parsed.entries.find(isVerifiable);
+function checksumFinding(entries: SourceEntry[], suffix: string, arrays: ParsedPkgbuild['arrays']): RuleHit | null {
+  const firstVerifiable = entries.find(isVerifiable);
   if (!firstVerifiable) return null;
 
-  const name = CHECKSUM_ARRAYS.find((candidate) => (extractArray(parsed.text, candidate) ?? []).length > 0);
+  const name = CHECKSUM_ARRAYS.find((candidate) => arrays.get(candidate + suffix)?.length);
   if (name === undefined) {
     return { ...entryHit(firstVerifiable), note: 'no checksum array covers the downloaded sources' };
   }
   if (!STRONG_CHECKSUM_ARRAYS.includes(name)) {
-    return { ...entryHit(firstVerifiable), note: `sources are only covered by weak checksums (${name})` };
+    return { ...entryHit(firstVerifiable), note: `sources are only covered by weak checksums (${name}${suffix})` };
   }
 
-  const skipped = skippedEntry(parsed.entries, extractArray(parsed.text, name) ?? []);
+  const skipped = skippedEntry(entries, arrays.get(name + suffix) ?? []);
   return skipped ? { ...entryHit(skipped), note: `checksum for "${sourceFileName(skipped)}" is SKIP` } : null;
 }
 
-function skippedEntry(entries: SourceEntry[], sums: string[]): SourceEntry | undefined {
+function skippedEntry(entries: SourceEntry[], sums: readonly string[]): SourceEntry | undefined {
   if (sums.length !== entries.length) return undefined;
 
-  return entries.find((entry, index) => isVerifiable(entry) && unquote(sums[index]).toUpperCase() === SKIP_CHECKSUM);
+  return entries.find((entry, index) => isVerifiable(entry) && sums[index].toUpperCase() === SKIP_CHECKSUM);
 }
 
 function sourceFileName(entry: SourceEntry): string {
@@ -205,12 +183,7 @@ export const PROVENANCE_RULES: Rule[] = [
       'A source entry still contains unresolved variables after PKGBUILD parsing, so its final download host can be neither determined nor reviewed. Verify where the download actually comes from.',
     informational: true,
 
-    check: (file) =>
-      entryHits(
-        file,
-        (entry) => entry.raw.includes('$') && !onlyReservedMetadataRemain(entry.raw),
-        () => 'Source contains unresolved variables',
-      ),
+    check: (file) => entryHits(file, isUnresolvable, () => 'Source contains unresolved variables'),
   },
   CHECKSUM_RULE,
 ];

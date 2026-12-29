@@ -50,6 +50,32 @@ describe('DiffScanService', () => {
     expect(findings).toHaveLength(0);
   });
 
+  describe('with a source variable outside the diff', () => {
+    const change = makeChange('@@ -3,1 +3,1 @@\n+source=("https://a.example/$_tag.zip")');
+    const isFlagged = async (fetchFullText: (path: string) => Promise<string>) =>
+      (await service.scanDiffs([change], { fetchFullText })).some(
+        (finding) => finding.ruleId === 'CAUR-UNRESOLVED-SOURCE',
+      );
+
+    it('resolves it from the full PKGBUILD', async () => {
+      const fetchFullText = vi.fn().mockResolvedValue('_tag=v1\n\nsource=("https://a.example/$_tag.zip")\n');
+
+      expect(await isFlagged(fetchFullText)).toBe(false);
+      expect(fetchFullText).toHaveBeenCalledExactlyOnceWith('testpkg/PKGBUILD');
+    });
+
+    it('keeps the finding when the full PKGBUILD cannot be loaded', async () => {
+      expect(await isFlagged(vi.fn().mockRejectedValue(new Error('404')))).toBe(true);
+    });
+
+    it('does not load a PKGBUILD whose sources resolve', async () => {
+      const fetchFullText = vi.fn();
+      await service.scanDiffs([makeChange(addedOnlyDiff(['source=("a.zip")']))], { fetchFullText });
+
+      expect(fetchFullText).not.toHaveBeenCalled();
+    });
+  });
+
   it('caps the number of findings per merge request', async () => {
     const changes = [...Array(150).keys()].map((index) =>
       makeChange(addedOnlyDiff([`eval "$x${index}"`]), { new_path: `pkg${index}/PKGBUILD` }),

@@ -1,4 +1,4 @@
-import { extractArray, hostOf, isReputable, isVcsSource, substituteVars } from './pkgbuild';
+import { entriesByArray, hostOf, isReputable, isVcsSource } from './pkgbuild';
 import { ScannedFile } from './rules/scanned-file';
 import { type MergeRequestDiffSchema } from '@gitbeaker/core';
 
@@ -59,20 +59,22 @@ export function extractIndicators(diffs: MergeRequestDiffSchema[]): ScanIndicato
 
     const { pkgbuild } = file;
     if (pkgbuild) {
-      const checksums = extractArray(pkgbuild.text, 'sha256sums');
-      pkgbuild.entries.forEach((entry, index) => {
-        if (entry.isVcs) return;
+      for (const [suffix, entries] of entriesByArray(pkgbuild.entries)) {
+        const checksums = pkgbuild.arrays.get(`sha256sums${suffix}`);
+        entries.forEach((entry, index) => {
+          if (entry.isVcs) return;
 
-        const url = checkableSource(entry.raw, pkgbuild.vars);
-        if (url) {
-          add({ type: 'url', value: url, context: `${file.path} (source)` });
-        }
+          const url = entry.isResolved ? checkableUrl(entry.url) : null;
+          if (url) {
+            add({ type: 'url', value: url, context: `${file.path} (source)` });
+          }
 
-        const hash = checksums?.[index]?.replace(/["']/g, '') ?? '';
-        if (SHA256.test(hash)) {
-          add({ type: 'file', value: hash, context: `${file.path} (source checksum)` });
-        }
-      });
+          const hash = checksums?.[index] ?? '';
+          if (SHA256.test(hash)) {
+            add({ type: 'file', value: hash, context: `${file.path} (source checksum)` });
+          }
+        });
+      }
     }
 
     if (!file.isInScope(['code'])) continue;
@@ -102,11 +104,6 @@ function checkableUrl(raw: string): string | null {
   if (host === null || isReputable(host) || PRIVATE_OR_LOOPBACK_HOST.test(host)) return null;
 
   return isDocumentationPage(url) ? null : url;
-}
-
-function checkableSource(raw: string, vars: ReadonlyMap<string, string>): string | null {
-  const expanded = substituteVars(raw, vars);
-  return expanded === null ? null : checkableUrl(expanded);
 }
 
 function isDocumentationPage(url: string): boolean {

@@ -34,6 +34,7 @@ export class ScannedFile {
    */
   readonly removedTexts: readonly string[];
 
+  private readonly fullText?: string;
   private masked?: readonly ScannedLine[];
   private maskedWithHeader?: readonly ScannedLine[];
   private parsedPkgbuild?: ParsedPkgbuild | null;
@@ -42,20 +43,26 @@ export class ScannedFile {
   constructor(
     change: ScannedChange,
     private readonly srcinfoVariables: ReadonlyMap<string, string> = new Map(),
+    fullText?: string,
   ) {
     this.path = change.new_path;
     this.isNew = change.new_file ?? false;
     this.isDeleted = change.deleted_file ?? false;
     this.diff = change.diff;
     const { visible, removed } = walkHunks(change.diff);
+    this.fullText = fullText !== undefined && containsLines(fullText, visible) ? fullText : undefined;
     this.visibleLines = maskEchoHeredocs(visible);
     this.removedTexts = removed;
   }
 
   /**
    * Folds the literal scalars of each .SRCINFO into its sibling PKGBUILD, so untouched `url=` and `pkgver=` lines outside the diff hunks still resolve.
+   * `fullTexts` holds the complete new version of a file by path, for diffs that clip the definition of a variable.
    */
-  static fromChanges(changes: readonly ScannedChange[]): ScannedFile[] {
+  static fromChanges(
+    changes: readonly ScannedChange[],
+    fullTexts: ReadonlyMap<string, string> = new Map(),
+  ): ScannedFile[] {
     const variablesByDirectory = new Map<string, ReadonlyMap<string, string>>();
     for (const change of changes) {
       if (change.deleted_file || posix.basename(change.new_path) !== SRCINFO_FILE) continue;
@@ -64,7 +71,14 @@ export class ScannedFile {
       variablesByDirectory.set(posix.dirname(change.new_path), parseSrcinfoVariables(lines));
     }
 
-    return changes.map((change) => new ScannedFile(change, variablesByDirectory.get(posix.dirname(change.new_path))));
+    return changes.map(
+      (change) =>
+        new ScannedFile(
+          change,
+          variablesByDirectory.get(posix.dirname(change.new_path)),
+          fullTexts.get(change.new_path),
+        ),
+    );
   }
 
   get directory(): string {
@@ -100,7 +114,7 @@ export class ScannedFile {
 
   get pkgbuild(): ParsedPkgbuild | null {
     return (this.parsedPkgbuild ??= this.isInScope(['pkgbuild'])
-      ? parsePkgbuild(this.visibleLines, this.srcinfoVariables)
+      ? parsePkgbuild(this.visibleLines, this.srcinfoVariables, this.fullText)
       : null);
   }
 
@@ -121,6 +135,14 @@ export class ScannedFile {
   private get maskedLinesWithHeader(): readonly ScannedLine[] {
     return (this.maskedWithHeader ??= maskChecksumValues(this.visibleLines));
   }
+}
+
+/**
+ * False when the text is another revision of the file than the diff.
+ */
+function containsLines(fullText: string, visible: readonly ScannedLine[]): boolean {
+  const fullLines = fullText.split('\n');
+  return visible.every(({ line, text }) => fullLines[line - 1] === text);
 }
 
 /**

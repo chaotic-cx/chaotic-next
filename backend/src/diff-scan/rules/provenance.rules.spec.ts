@@ -163,6 +163,17 @@ describe('provenance rules', () => {
 describe('SRC-004 checksum rule', () => {
   const checksumRule = () => ruleById(PROVENANCE_RULES, 'SRC-004');
 
+  it('compares each arch-specific array with its own checksums', () => {
+    const lines = [
+      'source_x86_64=("https://example.org/a.zip")',
+      "sha256sums_x86_64=('d41d8cd98f00b204e9800998ecf8427e')",
+      'source_aarch64=("https://example.org/b.zip")',
+      "sha256sums_aarch64=('SKIP')",
+    ];
+
+    expect(firstHit(checksumRule(), makeChange(addedOnlyDiff(lines)))?.note).toBe('checksum for "b.zip" is SKIP');
+  });
+
   it('flags sources without any checksum array', () => {
     const change = makeChange(
       ['@@ -0,0 +1,3 @@', '+url="https://example.org/project/"', '+source=("https://example.org/release.tar.gz")'].join(

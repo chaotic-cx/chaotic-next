@@ -1,7 +1,7 @@
-import { extractArray } from '../repo-manager/pkgbuild-classifier';
+import { type Fragment, known } from './bash-expansion';
+import { type ArrayElement, parseAssignedValue, PkgbuildEvaluator, SOURCE_ARRAY } from './pkgbuild-evaluator';
 import { isCommentLine } from './rules/diff-utils';
-import { nextOpenFunction, type OpenFunction, stripInlineComment } from './rules/shell-text';
-export { extractArray };
+import { scanBrackets, stripInlineComment } from './rules/shell-text';
 
 const REPUTABLE_HOSTS = [
   'apache.org',
@@ -31,22 +31,14 @@ const REPUTABLE_HOSTS = [
 ];
 
 const VCS_SOURCE = /(?:^|\s|::)(?:git|svn|hg|bzr)\+[A-Za-z]/;
+const UNRESOLVED_HOST = /[$`]/;
 const GIT_URL = /\.git(?:[?#].*)?$/i;
-
-/**
- * A POSIX variable reference: `$name` or `${name}` with an optional
- * `${name...}` operation body. Shared by `substituteVars` and the provenance
- * rule that tells resolvable metadata references apart from local variables.
- */
-export const VARIABLE_REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g;
 
 /** Matches a `.SRCINFO` scalar assignment such as `url = https://example.org`. */
 const SRCINFO_KEY_VALUE = /^\s*([A-Za-z0-9_]+)\s*=\s*(.+)$/;
 
-const SCALAR_ASSIGNMENT = /^\s*([A-Za-z_][A-Za-z0-9_]*)=(["']?)([^"'()\s]+)\2/;
 /** The `: ${NAME:=default}` idiom packages use for user-overridable build options. */
 export const DEFAULT_VALUE_ASSIGNMENT = /^\s*:\s*"?\$\{([A-Za-z_][A-Za-z0-9_]*):?=([^}]*)\}"?/;
-const ARRAY_ASSIGNMENT_START = /^\s*([A-Za-z_][A-Za-z0-9_]*)=\s*\((.*)$/;
 export const SHELL_BLOCK_START = /^\s*(?:if|for|while|until|case)\b/;
 export const SHELL_BLOCK_END = /^\s*(?:fi|done|esac)\b/;
 
@@ -69,6 +61,10 @@ export interface SourceEntry {
   fileName: string | null;
   host: string | null;
   isVcs: boolean;
+  /** The part after `source`, for example `_x86_64`. The checksum arrays of the entry end with it too. */
+  arraySuffix: string;
+  /** False when a part of the entry needs execution or an unknown variable. `raw` keeps the shell source of that part. */
+  isResolved: boolean;
   /** Line number of the source entry in the PKGBUILD, when it could be located. */
   line?: number;
 }
@@ -78,23 +74,25 @@ export interface ParsedPkgbuild {
   entries: SourceEntry[];
   urlHost: string | null;
   vars: ReadonlyMap<string, string>;
+  /** Resolved array values, for example of the checksum arrays. */
+  arrays: ReadonlyMap<string, readonly string[]>;
+  /** True when lines outside the visible text can change the source entries. */
+  needsFullText: boolean;
 }
 
-export function parseSourceEntry(resolved: string): SourceEntry {
-  /**
-   * Quoting never survives makepkg's own expansion, so interior quote pairs
-   * around a `filename::url` rename ("$file"::"$url") are removed as well.
-   */
-  const stripped = resolved.replace(/["']/g, '');
-  const separator = FILENAME_URL_SEPARATOR.exec(stripped);
+function parseSourceEntry({ text, isKnown, arraySuffix }: SourceElement, line: number | undefined): SourceEntry {
+  const separator = FILENAME_URL_SEPARATOR.exec(text);
   const fileName = separator?.[1] ?? null;
-  const url = separator === null ? stripped : stripped.slice(separator[0].length);
+  const url = separator === null ? text : text.slice(separator[0].length);
   return {
-    raw: stripped,
+    raw: text,
     url,
     fileName: fileName === '' ? null : fileName,
     host: hostOf(url),
     isVcs: isVcsSource(url),
+    arraySuffix,
+    isResolved: isKnown,
+    line,
   };
 }
 
@@ -102,7 +100,8 @@ export function hostOf(url: string): string | null {
   if (!/^[a-z+]+:\/\//i.test(url)) return null;
 
   try {
-    return new URL(url.replace(/^[a-z]+\+/i, '')).host;
+    const { host } = new URL(url.replace(/^[a-z]+\+/i, ''));
+    return UNRESOLVED_HOST.test(host) ? null : host;
   } catch {
     return null;
   }
@@ -112,63 +111,39 @@ export function isReputable(host: string): boolean {
   return REPUTABLE_HOSTS.some((reputable) => host === reputable || host.endsWith(`.${reputable}`));
 }
 
-function extractUrlHost(pkbuildText: string): string | null {
-  const match = pkbuildText.match(/(?:^|\s)url=(?:"([^"\n]+)"|'([^'\n]+)'|([^\s()#]+))/m);
-  const value = match?.[1] ?? match?.[2] ?? match?.[3];
-  return value ? hostOf(value) : null;
+/**
+ * Reserved top-level metadata that makepkg resolves from the package's own
+ * declarations before expanding `source=`. When one stays unresolved after
+ * scanning, the defining line merely fell outside the diff context window.
+ * Makepkg still resolves it, so the download location is not unknown. The
+ * scanner normally folds in the sibling `.SRCINFO` scalars to resolve these.
+ * The membership set is the fallback for when no `.SRCINFO` is in the diff.
+ */
+const MAKEPKG_METADATA_VARS = new Set(['pkgname', 'pkgbase', 'pkgver', 'pkgrel', 'epoch', 'pkgdesc', 'arch', 'url']);
+const VARIABLE_REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)[^}]*\}|\$([A-Za-z_][A-Za-z0-9_]*)/g;
+
+/** True when the download location stays unknown for a reason other than a clipped metadata line. */
+export function isUnresolvable({ isResolved, raw }: SourceEntry): boolean {
+  if (isResolved) return false;
+
+  const remaining = raw.replace(VARIABLE_REFERENCE, (whole, bracedName: string | undefined, bareName: string) =>
+    MAKEPKG_METADATA_VARS.has(bracedName ?? bareName) ? '' : whole,
+  );
+  return remaining === raw || UNRESOLVED_HOST.test(remaining);
 }
 
 export function extractScalarVars(pkgbuildText: string): Map<string, string> {
-  const vars = new Map<string, string>();
-  let openArrayName: string | null = null;
-  let openFunction: OpenFunction | null = null;
-  for (const rawLine of pkgbuildText.split('\n')) {
-    const wasInsideFunction: boolean = openFunction !== null;
-    openFunction = nextOpenFunction(openFunction, rawLine);
-    if (wasInsideFunction || openFunction !== null) continue;
+  const evaluator = new PkgbuildEvaluator(MAKEPKG_DEFAULTS);
+  evaluator.run(pkgbuildText);
 
-    const line = stripInlineComment(rawLine);
-    if (openArrayName !== null) {
-      openArrayName = captureFirstArrayElement(vars, openArrayName, line);
-      continue;
-    }
-
-    const defaulted = line.match(DEFAULT_VALUE_ASSIGNMENT);
-    if (defaulted !== null) {
-      vars.set(defaulted[1], unquote(defaulted[2].trim()));
-      continue;
-    }
-
-    const arrayStart = line.match(ARRAY_ASSIGNMENT_START);
-    if (arrayStart !== null) {
-      openArrayName = captureFirstArrayElement(vars, arrayStart[1], arrayStart[2]);
-      continue;
-    }
-
-    const scalar = line.match(SCALAR_ASSIGNMENT);
-    if (scalar !== null) {
-      vars.set(scalar[1], unquote(scalar[3]));
-    }
-  }
-
-  return expandVarReferences(vars);
+  return knownScalars(evaluator.variables);
 }
 
-/** Records the first element of `NAME=(…)`; bash expands `${NAME}` for arrays to that element. */
-function captureFirstArrayElement(vars: Map<string, string>, name: string, rest: string): string | null {
-  const closingIndex = rest.indexOf(')');
-  const tokens = rest
-    .slice(0, closingIndex === -1 ? rest.length : closingIndex)
-    .split(/\s+/)
-    .filter(Boolean);
-  if (!vars.has(name)) {
-    const head = tokens[0];
-    if (head !== undefined) {
-      vars.set(name, unquote(head));
-    }
-  }
-
-  return closingIndex === -1 ? name : null;
+/** Bash expands `${NAME}` of an array to its first element. */
+function knownScalars(variables: ReadonlyMap<string, ArrayElement[]>): Map<string, string> {
+  return new Map(
+    [...variables].flatMap(([name, [first]]) => (first?.isKnown && first.text !== '' ? [[name, first.text]] : [])),
+  );
 }
 
 /** Strips one matching surrounding quote pair, as PKGBUILD and .SRCINFO values use them. */
@@ -177,154 +152,28 @@ export function unquote(value: string): string {
   return (quote === '"' || quote === "'") && value.endsWith(quote) ? value.slice(1, -1) : value;
 }
 
-const MAX_EXPANSION_PASSES = 5;
+/** Makepkg-provided variables that are never declared in the PKGBUILD but have a stable default. */
+const MAKEPKG_DEFAULTS: ReadonlyMap<string, Fragment> = new Map([['CARCH', known('x86_64')]]);
+const ARRAY_REFERENCE = /\$\{[#!]?[A-Za-z_]\w*\[/;
 
-/**
- * Resolves variables that reference other variables (`pkgname=$_pkgname`),
- * mirroring the top-level evaluation order makepkg uses before reading source=.
- */
-function expandVarReferences(vars: Map<string, string>): Map<string, string> {
-  const expanded = new Map(vars);
-  for (let pass = 0; pass < MAX_EXPANSION_PASSES; pass++) {
-    let changed = false;
-    for (const [name, value] of expanded) {
-      const resolved = substituteVars(value, expanded);
-      if (resolved !== null && resolved !== value) {
-        expanded.set(name, resolved);
-        changed = true;
-      }
-    }
-
-    if (!changed) break;
-  }
-
-  return expanded;
+/** Values can hold references of their own, because callers collect them without expansion. */
+function asFragments(vars: ReadonlyMap<string, string>): Map<string, Fragment> {
+  return new Map([...vars].map(([name, text]) => [name, { text, isKnown: !UNRESOLVED_HOST.test(text) }]));
 }
 
-/** Makepkg-provided variables that are never declared in the PKGBUILD but have a stable default. */
-const MAKEPKG_DEFAULTS: ReadonlyMap<string, string> = new Map([['CARCH', 'x86_64']]);
-
-const unresolved = (match: string): string => `\u0000${match}`;
-
 /**
- * Expands POSIX-style parameter references with the known variables. Supported
- * forms beyond plain `$VAR` / `${VAR}` are default values (`${VAR:-x}`,
- * `${VAR:=x}`, `${VAR-x}`), substring expansion (`${VAR::3}`, `${VAR:2}`,
- * `${VAR:2:3}`), prefix/suffix strips with glob patterns (`${VAR#prefix}`,
- * `${pkgver%.*}`, `${pkgver##*-}`) and literal-pattern replacements
- * (`${VAR//./-}`, `${VAR/a/b}`). Glob patterns in replacements stay unresolvable.
+ * Expands the parameter references of an unquoted value. Null when a part cannot be known:
+ * unknown variables, command substitutions, and array references, which `vars` cannot answer.
  */
 export function substituteVars(template: string, vars: ReadonlyMap<string, string>): string | null {
-  const expanded = template.replace(
-    VARIABLE_REFERENCE,
-    (match, bracedName: string | undefined, operation: string | undefined, bareName: string | undefined) => {
-      const name = bareName ?? bracedName;
-      if (name === undefined) return match;
+  if (ARRAY_REFERENCE.test(template)) return null;
 
-      const value = vars.get(name) ?? MAKEPKG_DEFAULTS.get(name);
-      if (bareName !== undefined || operation === '' || operation === undefined) return value ?? unresolved(match);
+  const value = parseAssignedValue(`"${template.replace(/\\?"/g, '\\"')}"`);
+  if (value?.type !== 'Word') return null;
 
-      return applyParameterOperation(match, operation, value);
-    },
-  );
-  if (expanded.includes('\u0000') || expanded.includes('$')) return null;
-
-  return expanded;
-}
-
-function applyParameterOperation(match: string, operation: string, value: string | undefined): string {
-  const fallbackPrefix = operation.match(/^(?::=|:-|-)/);
-  if (fallbackPrefix !== null) {
-    const fallback = operation.slice(fallbackPrefix[0].length);
-    return value ?? fallback;
-  }
-  if (value === undefined) return unresolved(match);
-
-  /**
-   * Braced substring operations always start with the separating colon:
-   * `${var:N}` / `${var:N:M}` slice from an offset, `${var::N}` keeps N leading characters.
-   */
-  const substring = operation.match(/^:(:?)(-?\d+)(?::(-?\d+))?$/);
-  if (substring !== null) {
-    const first = Number.parseInt(substring[2], 10);
-    return substring[1] !== '' ? bashPrefix(value, first) : bashRange(value, first, substring[3]);
-  }
-
-  /**
-   * `${var#pat}` / `${var##pat}` strip a prefix, `${var%pat}` / `${var%%pat}` a suffix.
-   * Patterns may contain bash globs (`${pkgver%.*}`), matched like filename expansion.
-   */
-  const anchored = operation.match(/^(#{1,2}|%{1,2})(.+)$/);
-  if (anchored !== null) {
-    const stripped = stripByGlob(value, anchored[2], anchored[1].startsWith('#'), anchored[1].length === 2);
-    return stripped ?? unresolved(match);
-  }
-
-  // `${var/pat/repl}` replaces the first literal occurrence, `${var//pat/repl}` all of them.
-  const replacement = operation.match(/^\/{1,2}(.+)$/);
-  if (replacement !== null) {
-    const isAll = operation.startsWith('//');
-    const body = operation.slice(isAll ? 2 : 1);
-    const separator = body.indexOf('/');
-    const pattern = separator === -1 ? body : body.slice(0, separator);
-    const replacementText = separator === -1 ? '' : body.slice(separator + 1);
-    // Glob patterns in replacements would need real bash matching; they stay unresolvable.
-    if (pattern === '' || /[*?[\]]/.test(pattern)) return unresolved(match);
-
-    return isAll ? value.split(pattern).join(replacementText) : value.replace(pattern, replacementText);
-  }
-
-  return `\u0000${match}`;
-}
-
-/**
- * Applies bash `#`/`%` pattern stripping: character classes stay unsupported
- * (a literal `[` never matches, keeping the reference conservatively
- * unresolvable), while `*` and `?` behave like filename expansion.
- */
-function stripByGlob(value: string, pattern: string, isPrefix: boolean, longest: boolean): string | null {
-  let source = '';
-  for (const char of pattern) {
-    if (char === '*') source += '[\\s\\S]*';
-    else if (char === '?') source += '[\\s\\S]';
-    else source += char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  }
-
-  /**
-   * Try the shortest removed span first, or the longest when `longest` is set.
-   * The removed span for prefix strips grows from the left, for suffix strips from the right.
-   */
-  const lengths: number[] = [];
-  for (let length = 0; length <= value.length; length++) lengths.push(length);
-
-  if (longest) {
-    lengths.reverse();
-  }
-
-  for (const length of lengths) {
-    const candidate = isPrefix ? value.slice(0, length) : value.slice(value.length - length);
-    if (new RegExp(`^${source}$`).test(candidate)) {
-      return isPrefix ? value.slice(length) : value.slice(0, value.length - length);
-    }
-  }
-
-  return null;
-}
-
-function bashPrefix(value: string, keep: number): string {
-  const total = value.length;
-  const count = keep < 0 ? Math.max(total + keep, 0) : Math.min(keep, total);
-  return value.slice(0, count);
-}
-
-function bashRange(value: string, offset: number, lengthRaw: string | undefined): string {
-  const total = value.length;
-  const start = offset < 0 ? Math.max(total + offset, 0) : Math.min(offset, total);
-  if (lengthRaw === undefined) return value.slice(start);
-
-  const length = Number.parseInt(lengthRaw, 10);
-  const end = length < 0 ? Math.max(total + length, start) : Math.min(start + length, total);
-  return value.slice(start, end);
+  const evaluator = new PkgbuildEvaluator(new Map([...MAKEPKG_DEFAULTS, ...asFragments(vars)]));
+  const { text, isKnown } = evaluator.expandValue(value);
+  return isKnown ? text : null;
 }
 
 /**
@@ -349,37 +198,101 @@ export function parseSrcinfoVariables(lines: Iterable<string>): ReadonlyMap<stri
   return variables;
 }
 
+type VisibleLine = { line: number; text: string };
+
+const SOURCE_ASSIGNMENT = new RegExp(`^[ \\t]*${SOURCE_ARRAY.source.slice(1, -1)}\\+?=`, 'm');
+
+interface SourceElement extends ArrayElement {
+  arraySuffix: string;
+}
+
+function sourceElements(variables: ReadonlyMap<string, ArrayElement[]>): SourceElement[] {
+  return [...variables]
+    .filter(([name]) => SOURCE_ARRAY.test(name))
+    .flatMap(([name, elements]) =>
+      elements.map((element) => ({ ...element, arraySuffix: name.slice('source'.length) })),
+    );
+}
+
+/** Each source array has its own checksum arrays. */
+export function entriesByArray(entries: readonly SourceEntry[]): ReadonlyMap<string, SourceEntry[]> {
+  return Map.groupBy(entries, (entry) => entry.arraySuffix);
+}
+
+/** True when a `source=(` does not close before the hunk ends, so some entries are not visible. */
+function isSourceClipped(lines: readonly VisibleLine[]): boolean {
+  return lines.some(({ text }, start) => {
+    if (!SOURCE_ASSIGNMENT.test(text)) return false;
+
+    let depth = 0;
+    let quote: string | null = null;
+    for (let index = start; index < lines.length; index++) {
+      if (lines[index].line !== lines[start].line + index - start) return true;
+
+      const line = quote === null ? stripInlineComment(lines[index].text) : lines[index].text;
+      const scan = scanBrackets(line, '(', quote);
+      depth += scan.balance;
+      quote = scan.quote;
+      if (depth <= 0 && quote === null) return false;
+    }
+
+    return true;
+  });
+}
+
+/**
+ * Unbalanced quotes or brackets before a clipped `source=` can hide it from the parser,
+ * so the parse starts again at the assignment itself.
+ */
+function recoverSources(text: string, inherited: ReadonlyMap<string, Fragment>): SourceElement[] {
+  const start = text.search(SOURCE_ASSIGNMENT);
+  if (start === -1) return [];
+
+  const evaluator = new PkgbuildEvaluator(inherited);
+  evaluator.run(text.slice(start));
+
+  return sourceElements(evaluator.variables).map((element) => ({ ...element, offset: element.offset + start }));
+}
+
+/**
+ * Resolves the source entries, so host detection works for "$url/..." sources and findings show the
+ * actual URL. Diffs hold only changed hunks. `fullText` supplies the rest of the file, and without it
+ * the sibling `.SRCINFO` scalars fill the gaps. Only entries on visible lines are returned.
+ */
 export function parsePkgbuild(
-  lines: readonly { line: number; text: string }[],
+  lines: readonly VisibleLine[],
   srcinfoVariables: ReadonlyMap<string, string>,
+  fullText?: string,
 ): ParsedPkgbuild {
   const text = lines.map((line) => line.text).join('\n');
-  const vars = extractScalarVars(text);
+  const evaluatedText = fullText ?? text;
+  const inherited = new Map([...MAKEPKG_DEFAULTS, ...asFragments(srcinfoVariables)]);
+  const evaluator = new PkgbuildEvaluator(inherited);
+  evaluator.run(evaluatedText);
 
-  /**
-   * GitLab sends only changed hunks, so the PKGBUILD's `url=` may sit outside them.
-   * Sibling `.SRCINFO` scalars fill the gaps. PKGBUILD assignments win on conflict.
-   */
-  for (const [name, value] of srcinfoVariables) {
-    if (!vars.has(name)) {
-      vars.set(name, value);
-    }
+  const vars = knownScalars(evaluator.variables);
+  let sources = sourceElements(evaluator.variables);
+  if (evaluator.isIncomplete) {
+    const recovered = recoverSources(evaluatedText, new Map([...inherited, ...asFragments(vars)]));
+    sources = recovered.length > sources.length ? recovered : sources;
   }
 
-  /**
-   * Resolve variables up front so host detection works for "$url/..." style
-   * sources and findings display the actual URL instead of the template.
-   */
-  const entries = (extractArray(text, 'source') ?? []).map((raw) => {
-    const entry = parseSourceEntry(substituteVars(raw, vars) ?? raw);
-    // The unresolved template is what appears verbatim in the file; use it to locate the line.
-    const template = raw.replace(/["']/g, '');
-    return { ...entry, line: lines.find((line) => line.text.includes(template))?.line };
-  });
+  const visibleLines = new Set(lines.map(({ line }) => line));
+  const entries = sources
+    .filter((element) => element.text !== '')
+    .map((element) => {
+      const index = evaluatedText.slice(0, element.offset).split('\n').length - 1;
+      return parseSourceEntry(element, fullText === undefined ? lines[index]?.line : index + 1);
+    })
+    .filter(({ line }) => line !== undefined && visibleLines.has(line));
   return {
     text,
     entries,
-    urlHost: extractUrlHost(text) ?? hostOf(vars.get('url') ?? ''),
+    urlHost: hostOf(evaluator.variables.get('url')?.[0]?.text ?? ''),
     vars,
+    arrays: new Map(
+      [...evaluator.variables].map(([name, elements]) => [name, elements.map((element) => element.text)]),
+    ),
+    needsFullText: fullText === undefined && (entries.some(isUnresolvable) || isSourceClipped(lines)),
   };
 }

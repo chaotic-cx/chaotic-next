@@ -33,6 +33,25 @@ describe('extractIndicators', () => {
     expect(extractIndicators([change])).toEqual([]);
   });
 
+  it('checks renamed and arch-specific sources with the checksums of their own array', () => {
+    const hash = 'b'.repeat(64);
+    const change = makeChange(
+      addedOnlyDiff([
+        '_host=evil.example',
+        'source=("local.patch")',
+        "sha256sums=('SKIP')",
+        'source_x86_64=("app.zip::https://$_host/app.zip")',
+        `sha256sums_x86_64=('${hash}')`,
+      ]),
+      { new_path: 'foo/PKGBUILD' },
+    );
+
+    expect(extractIndicators([change])).toEqual([
+      { type: 'url', value: 'https://evil.example/app.zip', context: 'foo/PKGBUILD (source)' },
+      { type: 'file', value: hash, context: 'foo/PKGBUILD (source checksum)' },
+    ]);
+  });
+
   it('extracts source URLs and their sha256 checksums from PKGBUILDs', () => {
     const hash = 'a'.repeat(64);
     const change = makeChange(

@@ -38,6 +38,10 @@ export interface ScanOptions {
   surface?: RuleSurface;
   fetchAurDependencies?: AurDependencyFetcher;
   withLlm?: boolean;
+  /**
+   * Loads the new version of a changed file. Called only for a PKGBUILD whose diff clips a source variable.
+   */
+  fetchFullText?: (path: string) => Promise<string>;
 }
 
 @Injectable()
@@ -60,7 +64,7 @@ export class DiffScanService {
   async scanDiffs(diffs: MergeRequestDiffSchema[], options: ScanOptions = {}): Promise<DiffScanFinding[]> {
     await this.engine.loadFeeds();
 
-    const files = ScannedFile.fromChanges(diffs);
+    const files = await this.scannedFiles(diffs, options.fetchFullText);
     const findings = this.engine.run(files, options.surface ?? 'mr-diff');
     for (const file of files.filter((candidate) => !candidate.isDeleted)) {
       findings.push(...(await this.missingDependencies(file, options)), ...(await this.typosquatFindings(file)));
@@ -85,6 +89,26 @@ export class DiffScanService {
     if (confirmedLabel === scoreLabel) return { label: scoreLabel, loweredFrom: null, score, findings };
 
     return { label: scoreLabel === 'malware' ? 'suspicious' : null, loweredFrom: scoreLabel, score, findings };
+  }
+
+  private async scannedFiles(
+    diffs: MergeRequestDiffSchema[],
+    fetchFullText: ScanOptions['fetchFullText'],
+  ): Promise<ScannedFile[]> {
+    const files = ScannedFile.fromChanges(diffs);
+    const clipped = files.filter((file) => !file.isDeleted && file.pkgbuild?.needsFullText);
+    if (!fetchFullText || clipped.length === 0) return files;
+
+    const fullTexts = new Map<string, string>();
+    for (const { path } of clipped) {
+      try {
+        fullTexts.set(path, await fetchFullText(path));
+      } catch (err) {
+        this.pino.warn({ err, file: path }, 'Could not load the full PKGBUILD, the scan uses the diff only');
+      }
+    }
+
+    return ScannedFile.fromChanges(diffs, fullTexts);
   }
 
   private async missingDependencies(file: ScannedFile, options: ScanOptions): Promise<DiffScanFinding[]> {
